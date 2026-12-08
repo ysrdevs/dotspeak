@@ -34,8 +34,6 @@ With a model chosen, the panel still shows macOS's words while you speak. When y
 
 Transcribe 2 is the large model Nano is the small one of: slower, though still about a second for half a minute of speech on a recent Mac, and it wants about 3 GB of memory.
 
-The files of the two Transcribe models are not published yet. Until they are, each can be chosen only where its folder (`transcribe2-nano`, `transcribe2`) has been put by hand, in the folder that **Show Folder** opens.
-
 ## Things you can say
 
 With **Spoken punctuation** on, these are typed as marks. They are English, and work when the language is English.
@@ -87,7 +85,7 @@ In a password field the text is copied and not typed.
 
 - Speech is written down on this Mac. No sound leaves it, and no sound is kept.
 - The first time a language is used, macOS downloads what it needs for it from Apple.
-- A model is downloaded from Hugging Face when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
+- A model is downloaded from Hugging Face or GitHub when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
 - History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
 - Dotspeak watches for its one key. It does not read what you type.
 - The microphone is open only while Dotspeak is listening, and the panel shows when it is.
@@ -120,7 +118,7 @@ DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODEL_SOURCE="file://$PWD/models/" build/D
 ## Models
 
 - Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML files are by FluidInference.
-- Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0. Their Core ML files were made for Dotspeak.
+- Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0. Their Core ML files were made for Dotspeak and are kept in [dotspeak-models](https://github.com/ysrdevs/dotspeak-models).
 
 ## Licence
 

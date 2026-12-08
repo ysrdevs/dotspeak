@@ -212,6 +212,10 @@ enum EngineSelfTest {
             check(Scribes.current(language: "en-US") == .mac, "\(name): and the Mac's own writes the next dictation")
             Preferences.shared.engine = .mac
         }
+        // A place that has nothing, then one that has the files under flat names: the second is asked.
+        if let source = App.environment["DOTSPEAK_MODEL_SOURCE"], App.environment["DOTSPEAK_MODEL_MIRROR"] != nil, source.contains("nowhere") {
+            check(Engine.nano.sources.count == 2 && Engine.nano.sources[1].flat, "mirror: a second place is known")
+        }
         // With --network: one small file from where the app really fetches it, to see that the address answers
         // and what comes is what is expected.
         if CommandLine.arguments.contains("--network"), let small = Engine.parakeetFiles.first(where: { $0.path == "parakeet_vocab.json" }), let from = URL(string: Engine.parakeetSource + small.path) {
@@ -221,6 +225,35 @@ enum EngineSelfTest {
                 try? FileManager.default.removeItem(at: file)
             } catch {
                 check(false, "network: Parakeet's word list comes from Hugging Face (\(error))")
+            }
+            // The same for the models kept on GitHub: the smallest and the word list of each.
+            for model in [Engine.nano, .transcribe] {
+                // The real places, whatever this run was told to use in their stead: every file but the two
+                // big ones from Hugging Face, and two small ones from GitHub.
+                let first = (model == .nano ? Engine.nanoSource : Engine.transcribeSource).flatMap { URL(string: $0) }.map { ModelSource($0) }
+                check(first?.base.host == "huggingface.co", "network: \(model.rawValue) comes from Hugging Face first")
+                var right = 0
+                var asked = 0
+                for file in model.files where file.size < 1_000_000 {
+                    guard let first else { break }
+                    asked += 1
+                    if let fetched = try? await Fetch.file(first.address(of: file.path), progress: { _ in }) {
+                        if Models.matches(fetched, file) { right += 1 }
+                        try? FileManager.default.removeItem(at: fetched)
+                    }
+                }
+                check(asked >= 8 && right == asked, "network: \(right) of \(asked) small files of \(model.rawValue) come from Hugging Face as the app expects them")
+                guard let base = URL(string: Engine.mirror + model.folderName + "/") else { continue }
+                let mirror = ModelSource(base, flat: true)
+                for file in model.files where file.path == "vocab.json" || file.path == "Decoder8.mlmodelc/analytics/coremldata.bin" {
+                    do {
+                        let fetched = try await Fetch.file(mirror.address(of: file.path)) { _ in }
+                        check(Models.matches(fetched, file), "network: \(model.rawValue)'s \(file.path) comes from GitHub as the app expects it")
+                        try? FileManager.default.removeItem(at: fetched)
+                    } catch {
+                        check(false, "network: \(model.rawValue)'s \(file.path) comes from GitHub (\(error))")
+                    }
+                }
             }
             do {
                 let file = try await Fetch.file(URL(string: Engine.parakeetSource + "no-such-file.bin")!) { _ in }

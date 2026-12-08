@@ -1,6 +1,10 @@
 /// The files of each model that can be fetched: where each is, how big, and what its SHA-256 must be.
 /// Written from what was downloaded and checked when the model was added: a file that differs is not used.
 extension Engine {
+    /// Releases of ysrdevs/dotspeak-models hold the files of the models converted for Dotspeak, one release to
+    /// a model, named as its folder is. They are asked when the first place does not answer.
+    static let mirror = "https://github.com/ysrdevs/dotspeak-models/releases/download/"
+
     /// FluidInference's Core ML conversion of NVIDIA's Parakeet TDT 0.6B v3, at one fixed revision.
     static let parakeetSource = "https://huggingface.co/FluidInference/parakeet-tdt-0.6b-v3-coreml/resolve/7dd20fe6b1797d35f5e3307e8b1732d9a178edfe/"
     static let parakeetFiles: [ModelFile] = [
@@ -30,7 +34,7 @@ extension Engine {
 extension Engine {
     /// Cohere's Transcribe 2 Nano (revision 5c711e69 of CohereLabs/cohere-transcribe-2.0-nano), converted to
     /// Core ML for Dotspeak with the scripts in Scripts/convert: the 8-bit reader and writer.
-    static let nanoSource: String? = nil
+    static let nanoSource: String? = "https://huggingface.co/ysrdevs/cohere-transcribe-2.0-nano-coreml/resolve/1fd6a1f3235df227c37e5008fa5401059e04c45a/"
     static let nanoFiles: [ModelFile] = [
         ModelFile("Frontend.mlmodelc/analytics/coremldata.bin", 243, "0bcf4698a0ff555b8c33567e9eeaea76cb0fd2ba01dc6201685f60b32db3d681"),
         ModelFile("Frontend.mlmodelc/coremldata.bin", 565, "b04525734d7859fb06db7af31e90dd4ad40faa8f06b338bcfeb5e74bb2b40bfd"),
@@ -51,7 +55,7 @@ extension Engine {
 extension Engine {
     /// Cohere's Transcribe 2 (revision 48365bd7 of CohereLabs/cohere-transcribe-2.0), converted to Core ML for
     /// Dotspeak with the scripts in Scripts/convert: the 8-bit reader and writer.
-    static let transcribeSource: String? = nil
+    static let transcribeSource: String? = "https://huggingface.co/ysrdevs/cohere-transcribe-2.0-coreml/resolve/ef660a6950c2896adcb8f6069667ef8084e01351/"
     static let transcribeFiles: [ModelFile] = [
         ModelFile("Frontend.mlmodelc/analytics/coremldata.bin", 243, "da1caf1999cd6b3ff00d2ce4975c433bc3485580201a2c5d1ab26cafb0f24039"),
         ModelFile("Frontend.mlmodelc/coremldata.bin", 560, "1f596d4f2c44d97e821d6989b40e7e84e8b90608d48933cc456a1213a1b7d35a"),

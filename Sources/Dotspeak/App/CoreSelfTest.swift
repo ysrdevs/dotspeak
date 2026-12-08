@@ -41,6 +41,11 @@ enum CoreSelfTest {
         Preferences.shared.engine = .mac
         check(Engine.parakeet.writes("en-US") && Engine.parakeet.writes("uk-UA") && !Engine.parakeet.writes("ja-JP") && Engine.nano.writes("ja-JP") && !Engine.nano.writes("sv-SE") && Engine.mac.writes("th-TH"), "engines: each knows its languages")
         check(Engine.parakeet.files.count == 20 && Engine.parakeet.size == "632 MB" && Engine.parakeet.source?.host == "huggingface.co", "engines: Parakeet is 20 files, 632 MB, from one fixed revision")
+        let kept = ModelSource(URL(string: "https://example.com/models/nano/")!, flat: true)
+        check(kept.address(of: "Encoder8.mlmodelc/weights/weight.bin").absoluteString == "https://example.com/models/nano/Encoder8.mlmodelc__weights__weight.bin"
+              && ModelSource(URL(string: "https://example.com/models/nano/")!).address(of: "Encoder8.mlmodelc/weights/weight.bin").absoluteString == "https://example.com/models/nano/Encoder8.mlmodelc/weights/weight.bin",
+              "engines: a place with no folders names a file by its path")
+        check(Engine.parakeetFiles.count == 20 && Engine.nanoFiles.count == 13 && Engine.transcribeFiles.count == 13 && Engine.mirror.hasSuffix("/releases/download/"), "engines: the models made for Dotspeak have a second place to come from")
         check(Engine.parakeet.files.allSatisfy { $0.sha256.count == 64 && $0.size > 0 && !$0.path.contains("..") }, "engines: every file has its length and checksum")
         check(Words.megabytes(632_169_729) == "632 MB" && Words.megabytes(1_250_000_000) == "1.2 GB", "engines: sizes read in MB and GB")
         var row = SettingsPane.modelWords(.parakeet, here: false, chosen: false, share: nil, canFetch: true, problem: nil)

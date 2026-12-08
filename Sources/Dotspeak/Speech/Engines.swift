@@ -50,16 +50,26 @@ enum Engine: String, CaseIterable {
         }
     }
 
-    /// Where its files are fetched from. Nil when there is nowhere yet.
-    var source: URL? {
-        if let override = App.environment["DOTSPEAK_MODEL_SOURCE"] { return URL(string: override + folderName + "/") }
+    /// Where its files are fetched from, in the order they are tried. Empty when there is nowhere yet.
+    /// Debug: DOTSPEAK_MODEL_SOURCE=<address>/ is asked in place of them, for <address>/<folder>/<path>, and
+    /// DOTSPEAK_MODEL_MIRROR=<address>/ after it, for <address>/<folder>/<path with __ for />.
+    var sources: [ModelSource] {
+        if let override = App.environment["DOTSPEAK_MODEL_SOURCE"] {
+            let first = URL(string: override + folderName + "/").map { [ModelSource($0)] } ?? []
+            let second = App.environment["DOTSPEAK_MODEL_MIRROR"].flatMap { URL(string: $0 + folderName + "/") }.map { [ModelSource($0, flat: true)] } ?? []
+            return first + second
+        }
+        let mirror = URL(string: Self.mirror + folderName + "/").map { [ModelSource($0, flat: true)] } ?? []
         switch self {
-        case .mac: return nil
-        case .parakeet: return URL(string: Self.parakeetSource)
-        case .nano: return Self.nanoSource.flatMap { URL(string: $0) }
-        case .transcribe: return Self.transcribeSource.flatMap { URL(string: $0) }
+        case .mac: return []
+        case .parakeet: return URL(string: Self.parakeetSource).map { [ModelSource($0)] } ?? []
+        case .nano: return (Self.nanoSource.flatMap { URL(string: $0) }.map { [ModelSource($0)] } ?? []) + mirror
+        case .transcribe: return (Self.transcribeSource.flatMap { URL(string: $0) }.map { [ModelSource($0)] } ?? []) + mirror
         }
     }
+
+    /// The first place its files are fetched from. Nil when there is nowhere yet.
+    var source: URL? { sources.first?.base }
 
     var bytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
@@ -87,6 +97,22 @@ extension App {
             .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
         ])
         NSApp.orderFrontStandardAboutPanel(options: [.credits: words])
+    }
+}
+
+/// A place a model's files can be fetched from. A flat one has no folders: a file is named by its path, with
+/// two underscores where the path has a slash, as a release on GitHub has to hold it.
+struct ModelSource {
+    var base: URL
+    var flat: Bool
+
+    init(_ base: URL, flat: Bool = false) {
+        self.base = base
+        self.flat = flat
+    }
+
+    func address(of path: String) -> URL {
+        base.appendingPathComponent(flat ? path.replacingOccurrences(of: "/", with: "__") : path)
     }
 }
 
@@ -165,7 +191,8 @@ final class Models: NSObject {
     private func told() { NotificationCenter.default.post(name: Self.changed, object: nil) }
 
     func fetch(_ engine: Engine, then done: @escaping (Bool) -> Void = { _ in }) {
-        guard tasks[engine] == nil, !has(engine), canFetch(engine), let source = engine.source else {
+        let sources = engine.sources
+        guard tasks[engine] == nil, !has(engine), canFetch(engine), !sources.isEmpty else {
             done(has(engine))
             return
         }
@@ -187,23 +214,37 @@ final class Models: NSObject {
                     let already = await Task.detached { Self.matches(to, file) }.value
                     if !already {
                         let start = before
-                        let fetched = try await Fetch.file(source.appendingPathComponent(file.path)) { got in
-                            Task { @MainActor in
-                                guard let self, self.tasks[engine] != nil else { return }
-                                let now = Double(start + got) / Double(total)
-                                if now - (self.progress[engine] ?? 0) >= 0.005 {
-                                    self.progress[engine] = min(now, 1)
-                                    self.told()
+                        // Each place in turn: the next is asked when one does not answer, or what it sends is
+                        // not the file it should be.
+                        var arrived: URL?
+                        var failure: Error = FetchProblem.wrong
+                        for source in sources where arrived == nil {
+                            try Task.checkCancellation()
+                            do {
+                                let fetched = try await Fetch.file(source.address(of: file.path)) { got in
+                                    Task { @MainActor in
+                                        guard let self, self.tasks[engine] != nil else { return }
+                                        let now = Double(start + got) / Double(total)
+                                        if abs(now - (self.progress[engine] ?? 0)) >= 0.005 {
+                                            self.progress[engine] = min(now, 1)
+                                            self.told()
+                                        }
+                                    }
                                 }
+                                if await Task.detached(operation: { Self.matches(fetched, file) }).value {
+                                    arrived = fetched
+                                } else {
+                                    try? FileManager.default.removeItem(at: fetched)
+                                    failure = FetchProblem.wrong
+                                }
+                            } catch {
+                                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                                failure = error
                             }
                         }
-                        let right = await Task.detached { Self.matches(fetched, file) }.value
-                        guard right else {
-                            try? FileManager.default.removeItem(at: fetched)
-                            throw FetchProblem.wrong
-                        }
+                        guard let arrived else { throw failure }
                         try? FileManager.default.removeItem(at: to)
-                        try FileManager.default.moveItem(at: fetched, to: to)
+                        try FileManager.default.moveItem(at: arrived, to: to)
                     }
                     before += file.size
                     self?.progress[engine] = Double(before) / Double(total)

@@ -943,6 +943,12 @@ final class SettingsPane: FlippedView {
     let updates = DotSwitch(help: "Look for updates daily")
     let check = QuietButton("Check Now")
     let intro = QuietButton("Show Again")
+    let serve = DotSwitch(help: "Local server")
+    let copy = MenuButton("Copy")
+    let clock = QuietButton("Download")
+    private var serveRow: SettingRow?
+    private var copyRow: SettingRow?
+    private var clockRow: SettingRow?
     private var holdRow: SettingRow?
     private var engineRow: SettingRow?
     private var languageRow: SettingRow?
@@ -1163,7 +1169,36 @@ final class SettingsPane: FlippedView {
             SettingRow("Introduction", control: intro),
         ], side: 1)
 
-        for name in [Notification.Name.shortcutsChanged, .trustChanged, History.changed, Models.changed] {
+        // The door for other programs: shut until it is switched on here.
+        serve.onChange = { [weak self] on in
+            Preferences.shared.servesApps = on
+            LocalServer.shared.apply()
+            self?.refresh()
+        }
+        copy.action = { [weak self] button in
+            guard let port = LocalServer.shared.port else { return }
+            let token = LocalServer.shared.token
+            var items: [NSMenuItem] = LocalServer.Handout.allCases.map { handout in
+                ActionItem(handout.rawValue) { Typist.copy(handout.text(port: port, token: token)) }
+            }
+            items.insert(.separator(), at: 2)
+            items.append(.separator())
+            items.append(ActionItem("Make a New Token") {
+                LocalServer.shared.renewToken()
+                self?.refresh()
+            })
+            Make.popUp(items, under: button)
+        }
+        let serveLine = SettingRow("Local server", control: serve)
+        let copyLine = SettingRow("Set up a tool", detail: "Address, token, ready commands", control: copy)
+        clock.action = { [weak self] in self?.moveClock() }
+        let clockLine = SettingRow("Word times", control: clock)
+        serveRow = serveLine
+        copyRow = copyLine
+        clockRow = clockLine
+        add("Other apps", [serveLine, copyLine, clockLine], side: 0)
+
+        for name in [Notification.Name.shortcutsChanged, .trustChanged, History.changed, Models.changed, LocalServer.changed] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { if self?.isHidden == false { self?.refresh() } }
             }
@@ -1252,6 +1287,36 @@ final class SettingsPane: FlippedView {
         refresh()
     }
 
+    enum ClockMove: String {
+        case download = "Download"
+        case stop = "Stop"
+        case remove = "Remove"
+    }
+
+    /// What the row about word times says and offers. Parakeet times its own words; the Transcribe models
+    /// need files of their own for it. `wanted` is whether one of them is on this Mac, `share` how far the
+    /// download has come if one is running. Nil when there is nothing to say: the row is not shown.
+    static func clockWords(wanted: Bool, here: Bool, share: Double?, canFetch: Bool, problem: String?) -> (words: String, warns: Bool, move: ClockMove)? {
+        if let share { return ("Downloading: \(Int((share * 100).rounded(.down))) % of \(WordFiles.size)", false, .stop) }
+        if here { return ("The Transcribe models time each word", false, .remove) }
+        guard wanted, canFetch else { return nil }
+        if let problem { return (problem, true, .download) }
+        return ("For the Transcribe models · \(WordFiles.size)", false, .download)
+    }
+
+    /// Does what the button at the end of the word times row says.
+    func moveClock() {
+        let models = Models.shared
+        if models.isFetchingWordFiles {
+            models.stopWordFiles()
+        } else if models.hasWordFiles {
+            models.removeWordFiles()
+        } else {
+            models.fetchWordFiles { [weak self] _ in self?.refresh() }
+        }
+        refresh()
+    }
+
     /// What the line under "Written down by" says, and whether it is a warning.
     static func engineWords(chosen: Engine, language: String?, fetching: (engine: Engine, share: Double)?, problem: String?) -> (words: String, warns: Bool) {
         if let fetching {
@@ -1268,6 +1333,18 @@ final class SettingsPane: FlippedView {
     }
 
     /// What the line under "Language" says, and whether it is a warning. Only a model can tell languages apart.
+    /// What the server's row says under its name.
+    static func serverWords(_ state: LocalServer.State, wanted: Bool, models: Int) -> (words: String, warns: Bool) {
+        switch state {
+        case .failed(let why): return (why, true)
+        case .starting: return ("Starting…", false)
+        case .on(let port):
+            if models == 0 { return ("Download a model first", true) }
+            return ("This Mac only, at 127.0.0.1:\(port)", false)
+        case .off: return (wanted ? "Starting…" : "For tools and agents on this Mac", false)
+        }
+    }
+
     static func languageWords(_ language: String?, writer: Engine) -> (words: String, warns: Bool) {
         guard language == Preferences.anyLanguage else { return ("Written down on this Mac", false) }
         if writer == .mac { return ("Needs a model: until then, the Mac's language", true) }
@@ -1342,6 +1419,19 @@ final class SettingsPane: FlippedView {
         login.isOn = state != .off
         loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
         updates.isOn = preferences.checksForUpdates
+        let served = Self.serverWords(LocalServer.shared.state, wanted: preferences.servesApps, models: Engine.allCases.filter { $0 != .mac && models.has($0) }.count)
+        serve.isOn = preferences.servesApps
+        serveRow?.detail.stringValue = served.words
+        serveRow?.detail.textColor = (served.warns ? Look.red : Look.secondary).ns()
+        copyRow?.isHidden = LocalServer.shared.port == nil
+        let timing = Self.clockWords(wanted: Engine.allCases.contains { $0.wantsWordFiles && models.has($0) && !$0.timesWords }, here: models.hasWordFiles,
+                                     share: models.isFetchingWordFiles ? models.wordsProgress ?? 0 : nil,
+                                     canFetch: models.canFetchWordFiles, problem: models.wordsProblem)
+        clockRow?.isHidden = timing == nil
+        clockRow?.detail.stringValue = timing?.words ?? ""
+        clockRow?.detail.textColor = ((timing?.warns ?? false) ? Look.red : Look.secondary).ns()
+        clockRow?.progress = models.isFetchingWordFiles ? models.wordsProgress ?? 0 : nil
+        clock.title = (timing?.move ?? .download).rawValue
         for (accent, swatch) in colours { swatch.isOn = preferences.accent == accent }
         groups.forEach { group in group.rows.forEach { $0.needsLayout = true } }
         needsLayout = true

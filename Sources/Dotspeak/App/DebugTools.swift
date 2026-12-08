@@ -42,6 +42,8 @@ enum DebugTools {
     }
 
     private static func captureDemo(to path: String) {
+        // A picture of the local server switched on needs it running: in the scratch home, on this Mac alone.
+        LocalServer.shared.apply()
         let view = Demo.stage()
         let wait = Double(App.environment["DOTSPEAK_CAPTURE_DELAY"] ?? "") ?? 0.6
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) {

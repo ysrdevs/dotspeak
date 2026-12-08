@@ -29,14 +29,25 @@ final class Nano: Scribe {
 
     private let picture: MLModel
     private let reader: MLModel
-    private let writer: MLModel
+    /// Writers not in use. Each stretch being written has one to itself; another is loaded when all are out.
+    private var writers: [MLModel]
+    /// One thread at a time may make the picture, read it, or take a writer.
+    private let picturing = NSLock()
+    private let reading = NSLock()
+    private let lending = NSLock()
+    private let clocking = NSLock()
     /// Each piece of a word as the bytes it stands for.
     private let pieces: [[UInt8]]
+    private let folder: URL
+    /// What times the words: loaded the first time the times are asked for, if its files are here.
+    private var clock: WordClock?
+    private var clockFailed = false
 
     init(folder: URL, units: MLComputeUnits) throws {
+        self.folder = folder
         picture = try Tensors.model(folder, "Frontend", .cpuOnly)
         reader = try Tensors.model(folder, "Encoder8", units)
-        writer = try Tensors.model(folder, "Decoder8", .cpuOnly)
+        writers = [try Tensors.model(folder, "Decoder8", .cpuOnly)]
         let listed = try JSONDecoder().decode([String].self, from: Data(contentsOf: folder.appendingPathComponent("vocab.json")))
         guard listed.count > 510 else { throw ScribeProblem.missing("vocab.json") }
         pieces = listed.enumerated().map { number, piece in
@@ -49,19 +60,86 @@ final class Nano: Scribe {
 
     func write(_ samples: [Float], language: String?, tidy: Bool) throws -> String {
         guard samples.count >= Self.shortest else { return "" }
-        let code = language.flatMap { Locale(identifier: $0).language.languageCode?.identifier }
-        let opening = Self.opening + [tidy ? Self.tidied : Self.asSaid, code.flatMap { Self.languages[$0] } ?? Self.anyLanguage]
+        let opening = opening(language: language, tidy: tidy)
         let parts = Cuts.parts(samples, longest: Self.window)
-        let texts = try parts.map { try hear(samples[$0.range], opening: opening) }
+        let texts = try parts.map { try hear(samples[$0.range], opening: opening).text }
         // Chinese and Japanese are written with no spaces between the parts.
-        let letters = texts.joined().unicodeScalars.filter { $0.properties.isAlphabetic }
-        let unspaced = letters.filter { (0x3040...0x30FF).contains($0.value) || (0x3400...0x9FFF).contains($0.value) }.count * 2 > letters.count
-        return unspaced ? texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined() : Cuts.join(texts, parts)
+        return Self.unspaced(texts.joined()) ? texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined() : Cuts.join(texts, parts)
     }
 
-    /// The text of one stretch of sound of up to thirty-five seconds.
-    private func hear(_ sound: ArraySlice<Float>, opening: [Int]) throws -> String {
-        guard sound.count >= Self.shortest else { return "" }
+    var longest: Int { Self.window }
+
+    /// The writing is most of the work, and is done on the processor a piece of a word at a time: a Mac has
+    /// cores for several stretches at once. Debug: DOTSPEAK_AT_ONCE=<n>.
+    var atOnce: Int {
+        if let asked = App.environment["DOTSPEAK_AT_ONCE"].flatMap({ Int($0) }) { return max(asked, 1) }
+        return Self.streams
+    }
+
+    static let streams: Int = {
+        var cores: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        // The fast cores: the slow ones would hold a stretch back.
+        if sysctlbyname("hw.perflevel0.physicalcpu", &cores, &size, nil, 0) != 0 || cores < 1 { cores = Int32(ProcessInfo.processInfo.activeProcessorCount / 2) }
+        // Half of them, and six at the most: more than that gains nothing, each stretch being slower for the company.
+        return min(max(Int(cores) / 2, 1), 6)
+    }()
+
+    private func borrow() throws -> MLModel {
+        lending.lock()
+        let spare = writers.popLast()
+        lending.unlock()
+        return try spare ?? Tensors.model(folder, "Decoder8", .cpuOnly)
+    }
+
+    private func giveBack(_ writer: MLModel) {
+        lending.lock()
+        if writers.count < Self.streams { writers.append(writer) }
+        lending.unlock()
+    }
+    var timesWords: Bool { WordClock.place(for: folder) != nil }
+
+    /// Whether the files that time a model's words are on this Mac.
+    static func canTime(_ folder: URL) -> Bool { WordClock.place(for: folder) != nil }
+
+    func hear(_ sound: ArraySlice<Float>, language: String?, tidy: Bool, timed: Bool) throws -> Heard {
+        if timed {
+            clocking.lock()
+            defer { clocking.unlock() }
+            // Looked for each time: the files may have come, or gone, since the model was loaded.
+            if let place = WordClock.place(for: folder) {
+                if clock == nil, !clockFailed {
+                    clock = try? WordClock(folder: place, spelling: folder)
+                    clockFailed = clock == nil
+                }
+            } else {
+                clock = nil
+                clockFailed = false
+            }
+        }
+        let known = Self.code(language).flatMap { Self.languages[$0] == nil ? nil : $0 }
+        return try hear(sound, opening: opening(language: language, tidy: tidy), clock: timed ? clock : nil, language: known)
+    }
+
+    /// A language as two letters.
+    private static func code(_ language: String?) -> String? {
+        language.flatMap { Locale(identifier: $0).language.languageCode?.identifier }
+    }
+
+    /// The marks every text begins with: how to write, and in which language.
+    private func opening(language: String?, tidy: Bool) -> [Int] {
+        Self.opening + [tidy ? Self.tidied : Self.asSaid, Self.code(language).flatMap { Self.languages[$0] } ?? Self.anyLanguage]
+    }
+
+    /// Whether a text is written with no spaces between its words, as Chinese and Japanese are.
+    static func unspaced(_ text: String) -> Bool {
+        let letters = text.unicodeScalars.filter { $0.properties.isAlphabetic }
+        return letters.filter { (0x3040...0x30FF).contains($0.value) || (0x3400...0x9FFF).contains($0.value) }.count * 2 > letters.count
+    }
+
+    /// The text of one stretch of sound of up to thirty-five seconds, and with a clock, when each word was said.
+    private func hear(_ sound: ArraySlice<Float>, opening: [Int], clock: WordClock? = nil, language: String? = nil) throws -> Heard {
+        guard sound.count >= Self.shortest else { return Heard(text: "") }
         let audio = try Tensors.floats([1, Self.window])
         Tensors.zero(audio)
         let count = min(sound.count, Self.window)
@@ -92,13 +170,15 @@ final class Nano: Scribe {
         }
         let length = try Tensors.ints([1])
         length[0] = NSNumber(value: count)
-        let seen = try picture.prediction(from: MLDictionaryFeatureProvider(dictionary: ["audio": audio, "audio_length": length]))
-        let read = try reader.prediction(from: seen)
+        let seen = try picturing.withLock { try picture.prediction(from: MLDictionaryFeatureProvider(dictionary: ["audio": audio, "audio_length": length])) }
+        let read = try reading.withLock { try reader.prediction(from: seen) }
         guard let keys = read.featureValue(for: "cross_k"), let values = read.featureValue(for: "cross_v"), let mask = read.featureValue(for: "cross_mask") else {
             throw ScribeProblem.missing("cross_k")
         }
 
         // What the writer remembers of the pieces so far is kept by Core ML between one step and the next.
+        let writer = try borrow()
+        defer { giveBack(writer) }
         let memory = writer.makeState()
         let token = try Tensors.ints([1, 1])
         let position = try Tensors.ints([1])
@@ -120,6 +200,10 @@ final class Nano: Scribe {
 
         var bytes: [UInt8] = []
         for token in tokens.dropFirst(opening.count) where pieces.indices.contains(token) { bytes += pieces[token] }
-        return String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        // The clock looks at the same picture of the sound. Where it cannot place the words, the text stands
+        // without them.
+        let words = try? clock?.words(of: text, language: language, seen: seen, samples: count)
+        return Heard(text: text, words: words ?? [])
     }
 }

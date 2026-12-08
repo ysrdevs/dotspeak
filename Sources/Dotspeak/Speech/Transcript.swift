@@ -1,0 +1,365 @@
+import AVFoundation
+import Foundation
+
+/// One word and when it was said, in seconds from the start of the sound.
+struct Word: Equatable {
+    var text: String
+    var start: Double
+    var end: Double
+}
+
+/// What one stretch of sound was heard as. The words are there only when they were asked for and the model
+/// can time them.
+struct Heard {
+    var text: String
+    var words: [Word] = []
+}
+
+/// A run of words that belong together: a sentence, or a line of a subtitle.
+struct Passage: Equatable {
+    var start: Double
+    var end: Double
+    var text: String
+}
+
+/// A whole recording written down.
+struct Transcript {
+    var text: String
+    /// Empty when the words were not asked for, or the model cannot time them.
+    var words: [Word]
+    var passages: [Passage]
+    /// How long the sound is, in seconds.
+    var duration: Double
+    var engine: Engine
+    /// The language asked for, if one was.
+    var language: String?
+}
+
+enum TranscriptProblem: Error, Equatable {
+    /// The model's files are not on this Mac, or could not be loaded.
+    case noModel
+    case stopped
+}
+
+/// Writes down a recording of any length. It goes to the model a stretch at a time, so a dictation that ends
+/// meanwhile waits for one stretch at the most and not for the whole recording.
+enum Transcriber {
+    static let rate = 16000
+    /// A stretch quieter than this has nobody speaking in it, and a model handed one makes words up.
+    static let silence: Float = 1e-4
+
+    static func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, timed: Bool,
+                      stopped: @escaping @Sendable () -> Bool = { false }) async throws -> Transcript {
+        let duration = Double(samples.count) / Double(rate)
+        guard let scribe = await Scribes.shared.scribe(for: engine) else { throw TranscriptProblem.noModel }
+        let facts = (longest: scribe.longest, timesWords: scribe.timesWords, atOnce: scribe.atOnce)
+        let parts = Cuts.parts(samples, longest: facts.longest, rate: rate)
+        var heard = [Heard?](repeating: nil, count: parts.count)
+        // The stretches with nobody speaking in them need no model.
+        var wanted: [Int] = []
+        for (index, part) in parts.enumerated() {
+            var power: Float = 0
+            for sample in samples[part.range] { power += sample * sample }
+            if part.range.isEmpty || (power / Float(part.range.count)).squareRoot() < silence { heard[index] = Heard(text: "") } else { wanted.append(index) }
+        }
+
+        if facts.atOnce <= 1 {
+            for index in wanted {
+                if stopped() { throw TranscriptProblem.stopped }
+                guard let one = await Scribes.shared.hear(Array(samples[parts[index].range]), with: engine, language: language, tidy: tidy, timed: timed) else {
+                    throw TranscriptProblem.noModel
+                }
+                heard[index] = one
+            }
+        } else {
+            // Several stretches at a time, each on a thread of its own. A new one is begun only when no
+            // dictation is waiting to be written: the model is the same one, and a dictation comes first.
+            let ears = Ears(scribe)
+            var failed = false
+            var next = 0
+            await withTaskGroup(of: (Int, Heard?).self) { group in
+                func begin() {
+                    guard next < wanted.count, !failed, !stopped() else { return }
+                    let index = wanted[next]
+                    next += 1
+                    let sound = samples[parts[index].range]
+                    group.addTask { (index, await ears.hear(sound, language: language, tidy: tidy, timed: timed)) }
+                }
+                for _ in 0..<facts.atOnce { begin() }
+                for await (index, one) in group {
+                    if let one { heard[index] = one } else { failed = true }
+                    await Scribes.shared.turn()
+                    begin()
+                }
+            }
+            if stopped() { throw TranscriptProblem.stopped }
+            if failed || heard.contains(where: { $0 == nil }) { throw TranscriptProblem.noModel }
+        }
+        return join(heard.map { $0 ?? Heard(text: "") }, parts, duration: duration, engine: engine, language: language, timed: timed && facts.timesWords)
+    }
+
+    /// A model that hears several stretches at once, each on a thread that may wait while it works.
+    private final class Ears: @unchecked Sendable {
+        private let scribe: Scribe
+        private let threads = DispatchQueue(label: "com.ysr.dotspeak.ears", qos: .userInitiated, attributes: .concurrent)
+
+        init(_ scribe: Scribe) { self.scribe = scribe }
+
+        func hear(_ sound: ArraySlice<Float>, language: String?, tidy: Bool, timed: Bool) async -> Heard? {
+            await withCheckedContinuation { answer in
+                threads.async { answer.resume(returning: try? self.scribe.hear(sound, language: language, tidy: tidy, timed: timed)) }
+            }
+        }
+    }
+
+    /// The stretches as one text, with every word's time counted from the start of the recording.
+    static func join(_ heard: [Heard], _ parts: [Cuts.Part], duration: Double, engine: Engine, language: String?, timed: Bool) -> Transcript {
+        let texts = heard.map(\.text)
+        let unspaced = Nano.unspaced(texts.joined())
+        let stitched = Cuts.stitch(texts, parts)
+        let text = unspaced ? texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined() : stitched.whole
+
+        var words: [Word] = []
+        // Where each stretch's words end in the list, for the passages of a model that times nothing.
+        for (index, part) in parts.enumerated() {
+            let offset = Double(part.range.lowerBound) / Double(rate)
+            var mine = heard[index].words.map { Word(text: $0.text, start: $0.start + offset, end: $0.end + offset) }
+            let own = texts[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            let ownUnspaced = Nano.unspaced(own)
+            if timed, mine.isEmpty, !own.isEmpty {
+                // A stretch whose words could not be placed in its sound: they share out its time by their length.
+                mine = guessed(own, from: offset, to: Double(part.range.upperBound) / Double(rate), spaced: !ownUnspaced)
+            }
+            if unspaced != ownUnspaced, !mine.isEmpty {
+                // A stretch in another kind of writing than the whole: its words are made to join as the rest do.
+                mine = unspaced ? mine.map { Word(text: " " + $0.text, start: $0.start, end: $0.end) } : WordClock.gathered(mine)
+            }
+            if !unspaced, !mine.isEmpty {
+                // What was mended in the text where two stretches meet is mended in the words too.
+                let mend = stitched.mends[index]
+                if mend.stop, let last = words.indices.last, words[last].text.hasSuffix(".") { words[last].text.removeLast() }
+                if mend.small, let first = mine[0].text.first { mine[0].text = first.lowercased() + mine[0].text.dropFirst() }
+            }
+            words += mine
+        }
+        words.removeAll { $0.text.isEmpty }
+
+        let passages: [Passage]
+        if timed, !words.isEmpty {
+            passages = Passages.sentences(words, spaced: !unspaced)
+        } else {
+            // Without the words' times, each stretch's sentences share out its time by their length.
+            words = []
+            var all: [Passage] = []
+            let mended = unspaced ? texts : mendedTexts(texts, stitched.mends)
+            for (index, part) in parts.enumerated() {
+                let start = Double(part.range.lowerBound) / Double(rate)
+                let end = Double(part.range.upperBound) / Double(rate)
+                all += Passages.spread(mended[index], from: start, to: end)
+            }
+            passages = all
+        }
+        return Transcript(text: text, words: timed ? words : [], passages: passages, duration: duration, engine: engine, language: language)
+    }
+
+    /// A text's words sharing out a stretch of time by how long each is. Text with no spaces goes a letter
+    /// at a time, a mark with the letter before it.
+    static func guessed(_ text: String, from: Double, to: Double, spaced: Bool) -> [Word] {
+        var pieces: [String] = []
+        if spaced {
+            pieces = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        } else {
+            for letter in text {
+                if !pieces.isEmpty, !letter.isLetter, !letter.isNumber { pieces[pieces.count - 1].append(letter) } else { pieces.append(String(letter)) }
+            }
+        }
+        let total = max(pieces.reduce(0) { $0 + $1.count }, 1)
+        var words: [Word] = []
+        var at = from
+        for piece in pieces {
+            let length = (to - from) * Double(piece.count) / Double(total)
+            words.append(Word(text: piece, start: (at * 100).rounded() / 100, end: ((at + length) * 100).rounded() / 100))
+            at += length
+        }
+        return words
+    }
+
+    /// Each stretch's text as it stands in the whole.
+    private static func mendedTexts(_ texts: [String], _ mends: [Cuts.Mend]) -> [String] {
+        var mended = texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var last: Int?
+        for index in mended.indices where !mended[index].isEmpty {
+            if mends[index].stop, let last, mended[last].hasSuffix(".") { mended[last].removeLast() }
+            if mends[index].small, let first = mended[index].first { mended[index] = first.lowercased() + mended[index].dropFirst() }
+            last = index
+        }
+        return mended
+    }
+}
+
+/// Words gathered into sentences, and into lines short enough to read as subtitles.
+enum Passages {
+    static let enders: Set<Character> = [".", "?", "!", "。", "？", "！", "…"]
+
+    private static func ends(_ word: String) -> Bool {
+        var word = Substring(word)
+        while let last = word.last, "\"'”’)]»".contains(last) { word = word.dropLast() }
+        return word.last.map { enders.contains($0) } ?? false
+    }
+
+    /// Sentences: a passage ends at a full stop, at a pause, or when it has grown long.
+    static func sentences(_ words: [Word], spaced: Bool) -> [Passage] {
+        gather(words, spaced: spaced, letters: 240, seconds: 30, pause: 1.5, softLetters: 0)
+    }
+
+    /// Lines for subtitles: two lines of text at the most, on screen for a few seconds.
+    static func captions(_ words: [Word], spaced: Bool) -> [Passage] {
+        gather(words, spaced: spaced, letters: spaced ? 84 : 40, seconds: 6, pause: 0.7, softLetters: spaced ? 42 : 20)
+    }
+
+    private static func gather(_ words: [Word], spaced: Bool, letters: Int, seconds: Double, pause: Double, softLetters: Int) -> [Passage] {
+        var passages: [Passage] = []
+        var text = ""
+        var start = 0.0
+        var end = 0.0
+        func close() {
+            let trimmed = text.trimmingCharacters(in: .whitespaces)
+            if !trimmed.isEmpty { passages.append(Passage(start: start, end: max(end, start), text: trimmed)) }
+            text = ""
+        }
+        for (index, word) in words.enumerated() {
+            let piece = spaced && !text.isEmpty ? " " + word.text : word.text
+            if !text.isEmpty, text.count + piece.count > letters || word.end - start > seconds || word.start - end > pause { close() }
+            if text.isEmpty { start = word.start }
+            text += text.isEmpty ? word.text : piece
+            end = word.end
+            let commas = softLetters > 0 && text.count >= softLetters && (word.text.last.map { ",;:，、；：".contains($0) } ?? false)
+            if ends(word.text) || commas || index == words.count - 1 { close() }
+        }
+        return passages
+    }
+
+    /// A text's sentences sharing out a stretch of time by how long each is.
+    static func spread(_ text: String, from: Double, to: Double) -> [Passage] {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+        var sentences: [String] = []
+        var now = ""
+        for letter in text {
+            now.append(letter)
+            if enders.contains(letter) {
+                sentences.append(now)
+                now = ""
+            }
+        }
+        if !now.trimmingCharacters(in: .whitespaces).isEmpty { sentences.append(now) }
+        // A closing quote or a second mark belongs to the sentence before it.
+        var whole: [String] = []
+        for sentence in sentences {
+            let trimmed = sentence.trimmingCharacters(in: .whitespaces)
+            if trimmed.count <= 2, !whole.isEmpty, !trimmed.contains(where: \.isLetter), !trimmed.contains(where: \.isNumber) {
+                whole[whole.count - 1] += trimmed
+            } else if !trimmed.isEmpty {
+                whole.append(trimmed)
+            }
+        }
+        let total = max(whole.reduce(0) { $0 + $1.count }, 1)
+        var passages: [Passage] = []
+        var at = from
+        for sentence in whole {
+            let length = (to - from) * Double(sentence.count) / Double(total)
+            passages.append(Passage(start: at, end: at + length, text: sentence))
+            at += length
+        }
+        return passages
+    }
+}
+
+/// A transcript as the files subtitles are kept in.
+enum Subtitles {
+    private static func stamp(_ seconds: Double, comma: Bool) -> String {
+        let thousandths = Int((max(seconds, 0) * 1000).rounded())
+        let (hours, rest) = thousandths.quotientAndRemainder(dividingBy: 3_600_000)
+        let (minutes, last) = rest.quotientAndRemainder(dividingBy: 60000)
+        return String(format: "%02d:%02d:%02d%@%03d", hours, minutes, last / 1000, comma ? "," : ".", last % 1000)
+    }
+
+    /// The lines to show: made from the words when they are timed, and the sentences as they are otherwise.
+    static func lines(_ transcript: Transcript) -> [Passage] {
+        var lines = transcript.words.isEmpty ? transcript.passages : Passages.captions(transcript.words, spaced: !Nano.unspaced(transcript.text))
+        // No line leaves the screen before it could be read, and none stays on into the next.
+        for index in lines.indices {
+            let next = index + 1 < lines.count ? lines[index + 1].start : transcript.duration
+            if lines[index].end - lines[index].start < 0.6 { lines[index].end = min(lines[index].start + 0.6, max(next, lines[index].end)) }
+        }
+        return lines
+    }
+
+    static func srt(_ transcript: Transcript) -> String {
+        lines(transcript).enumerated().map { index, line in
+            "\(index + 1)\n\(stamp(line.start, comma: true)) --> \(stamp(line.end, comma: true))\n\(line.text)\n"
+        }.joined(separator: "\n")
+    }
+
+    static func vtt(_ transcript: Transcript) -> String {
+        "WEBVTT\n\n" + lines(transcript).map { line in
+            "\(stamp(line.start, comma: false)) --> \(stamp(line.end, comma: false))\n\(line.text)\n"
+        }.joined(separator: "\n")
+    }
+}
+
+/// A sound file, or the sound of a film, as one channel of plain numbers at 16 kHz: what the models take.
+enum Sound {
+    enum Problem: Error, Equatable {
+        /// Not a file macOS can read sound from.
+        case unreadable
+        /// A file with no sound in it.
+        case silent
+        /// Longer than the app will take at once.
+        case tooLong
+    }
+
+    /// Four hours: about a gigabyte of memory while it is written down.
+    static let longest = 4.0 * 3600
+
+    static func samples(of url: URL) async throws -> [Float] {
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first else { throw Problem.unreadable }
+        if let length = try? await asset.load(.duration).seconds, length.isFinite, length > longest { throw Problem.tooLong }
+        guard let reader = try? AVAssetReader(asset: asset) else { throw Problem.unreadable }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Transcriber.rate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ])
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { throw Problem.unreadable }
+        reader.add(output)
+        guard reader.startReading() else { throw Problem.unreadable }
+        var samples: [Float] = []
+        let most = Int(longest) * Transcriber.rate
+        while let buffer = output.copyNextSampleBuffer() {
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            let length = CMBlockBufferGetDataLength(block)
+            guard length >= MemoryLayout<Float>.size else { continue }
+            let count = length / MemoryLayout<Float>.size
+            let before = samples.count
+            samples.append(contentsOf: repeatElement(0, count: count))
+            let status = samples.withUnsafeMutableBytes { bytes in
+                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size, destination: bytes.baseAddress! + before * MemoryLayout<Float>.size)
+            }
+            if status != kCMBlockBufferNoErr { samples.removeLast(count) }
+            if samples.count > most {
+                reader.cancelReading()
+                throw Problem.tooLong
+            }
+        }
+        guard reader.status == .completed else { throw Problem.unreadable }
+        guard !samples.isEmpty else { throw Problem.silent }
+        return samples
+    }
+}

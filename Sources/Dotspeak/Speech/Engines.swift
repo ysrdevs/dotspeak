@@ -76,6 +76,9 @@ enum Engine: String, CaseIterable {
     /// "632 MB"
     var size: String { Words.megabytes(bytes) }
 
+    /// The two Transcribe models write text and keep no time: their words are timed by files of their own.
+    var wantsWordFiles: Bool { self == .nano || self == .transcribe }
+
     func writes(_ language: String?) -> Bool {
         guard let languages, language != Preferences.anyLanguage else { return true }
         let code = Locale(identifier: language ?? Locale.current.identifier).language.languageCode?.identifier ?? "en"
@@ -203,59 +206,15 @@ final class Models: NSObject {
         let total = max(engine.bytes, 1)
         let folder = Self.folder(engine)
         tasks[engine] = Task { [weak self] in
-            var problem: String?
-            do {
-                var before: Int64 = 0
-                for file in files {
-                    try Task.checkCancellation()
-                    let to = folder.appendingPathComponent(file.path)
-                    try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    // A file that is already here and right is not fetched twice: a download can be picked up again.
-                    let already = await Task.detached { Self.matches(to, file) }.value
-                    if !already {
-                        let start = before
-                        // Each place in turn: the next is asked when one does not answer, or what it sends is
-                        // not the file it should be.
-                        var arrived: URL?
-                        var failure: Error = FetchProblem.wrong
-                        for source in sources where arrived == nil {
-                            try Task.checkCancellation()
-                            do {
-                                let fetched = try await Fetch.file(source.address(of: file.path)) { got in
-                                    Task { @MainActor in
-                                        guard let self, self.tasks[engine] != nil else { return }
-                                        let now = Double(start + got) / Double(total)
-                                        if abs(now - (self.progress[engine] ?? 0)) >= 0.005 {
-                                            self.progress[engine] = min(now, 1)
-                                            self.told()
-                                        }
-                                    }
-                                }
-                                if await Task.detached(operation: { Self.matches(fetched, file) }).value {
-                                    arrived = fetched
-                                } else {
-                                    try? FileManager.default.removeItem(at: fetched)
-                                    failure = FetchProblem.wrong
-                                }
-                            } catch {
-                                if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-                                failure = error
-                            }
-                        }
-                        guard let arrived else { throw failure }
-                        try? FileManager.default.removeItem(at: to)
-                        try FileManager.default.moveItem(at: arrived, to: to)
+            let problem = await Self.bring(files, from: sources, to: folder) { got in
+                Task { @MainActor in
+                    guard let self, self.tasks[engine] != nil else { return }
+                    let now = min(Double(got) / Double(total), 1)
+                    if abs(now - (self.progress[engine] ?? 0)) >= 0.005 || got == total {
+                        self.progress[engine] = now
+                        self.told()
                     }
-                    before += file.size
-                    self?.progress[engine] = Double(before) / Double(total)
-                    self?.told()
                 }
-            } catch is CancellationError {
-                problem = ""
-            } catch FetchProblem.wrong {
-                problem = "A file did not arrive whole"
-            } catch {
-                problem = (error as? URLError)?.code == .cancelled ? "" : "The download stopped"
             }
             guard let self else { return }
             self.tasks[engine] = nil
@@ -265,6 +224,125 @@ final class Models: NSObject {
             self.told()
             done(problem == nil && self.has(engine))
         }
+    }
+
+    /// Fetches files into a folder, each from the first place that sends it whole, saying how many bytes have
+    /// come. A file that is already there and right is not fetched twice, so a download can be picked up
+    /// again. Answers nil when all are there, a few words when not, and no words when it was stopped.
+    nonisolated private static func bring(_ files: [ModelFile], from sources: [ModelSource], to folder: URL,
+                                          moved: @escaping @Sendable (Int64) -> Void) async -> String? {
+        do {
+            var before: Int64 = 0
+            for file in files {
+                try Task.checkCancellation()
+                let to = folder.appendingPathComponent(file.path)
+                try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let already = await Task.detached { Self.matches(to, file) }.value
+                if !already {
+                    let start = before
+                    // Each place in turn: the next is asked when one does not answer, or what it sends is
+                    // not the file it should be.
+                    var arrived: URL?
+                    var failure: Error = FetchProblem.wrong
+                    for source in sources where arrived == nil {
+                        try Task.checkCancellation()
+                        do {
+                            let fetched = try await Fetch.file(source.address(of: file.path)) { got in moved(start + got) }
+                            if await Task.detached(operation: { Self.matches(fetched, file) }).value {
+                                arrived = fetched
+                            } else {
+                                try? FileManager.default.removeItem(at: fetched)
+                                failure = FetchProblem.wrong
+                            }
+                        } catch {
+                            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
+                            failure = error
+                        }
+                    }
+                    guard let arrived else { throw failure }
+                    try? FileManager.default.removeItem(at: to)
+                    try FileManager.default.moveItem(at: arrived, to: to)
+                }
+                before += file.size
+                moved(before)
+            }
+            return nil
+        } catch is CancellationError {
+            return ""
+        } catch FetchProblem.wrong {
+            return "A file did not arrive whole"
+        } catch {
+            return (error as? URLError)?.code == .cancelled ? "" : "The download stopped"
+        }
+    }
+
+    // MARK: - What times the words of the Transcribe models
+
+    nonisolated static let wordsFolder = root.appendingPathComponent(WordFiles.folderName, isDirectory: true)
+
+    /// How far their download has come, from 0 to 1. Nil when none is going.
+    private(set) var wordsProgress: Double?
+    /// Why the last download of them stopped, in a few words.
+    private(set) var wordsProblem: String?
+    private var wordsTask: Task<Void, Never>?
+
+    /// Every file is there and as long as it should be.
+    var hasWordFiles: Bool {
+        WordFiles.files.allSatisfy { file in
+            let size = (try? FileManager.default.attributesOfItem(atPath: Self.wordsFolder.appendingPathComponent(file.path).path)[.size] as? NSNumber)?.int64Value
+            return size == file.size
+        }
+    }
+
+    var isFetchingWordFiles: Bool { wordsTask != nil }
+
+    /// Whether there is somewhere to fetch them from. In a test run the network is never used.
+    var canFetchWordFiles: Bool {
+        guard let first = WordFiles.sources.first?.base else { return false }
+        return App.scratchHome == nil || first.isFileURL
+    }
+
+    func fetchWordFiles(then done: @escaping (Bool) -> Void = { _ in }) {
+        let sources = WordFiles.sources
+        guard wordsTask == nil, !hasWordFiles, canFetchWordFiles else {
+            done(hasWordFiles)
+            return
+        }
+        wordsProblem = nil
+        wordsProgress = 0
+        told()
+        let total = max(WordFiles.bytes, 1)
+        wordsTask = Task { [weak self] in
+            let problem = await Self.bring(WordFiles.files, from: sources, to: Self.wordsFolder) { got in
+                Task { @MainActor in
+                    guard let self, self.wordsTask != nil else { return }
+                    let now = min(Double(got) / Double(total), 1)
+                    if abs(now - (self.wordsProgress ?? 0)) >= 0.005 || got == total {
+                        self.wordsProgress = now
+                        self.told()
+                    }
+                }
+            }
+            guard let self else { return }
+            self.wordsTask = nil
+            self.wordsProgress = nil
+            if let problem, !problem.isEmpty { self.wordsProblem = problem }
+            self.told()
+            done(problem == nil && self.hasWordFiles)
+        }
+    }
+
+    func stopWordFiles() {
+        wordsTask?.cancel()
+    }
+
+    func removeWordFiles() {
+        stopWordFiles()
+        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: Self.wordsFolder, resultingItemURL: nil)) == nil {
+            try? FileManager.default.removeItem(at: Self.wordsFolder)
+        }
+        wordsProblem = nil
+        told()
     }
 
     func stop(_ engine: Engine) {
@@ -301,6 +379,8 @@ final class Models: NSObject {
         }
         here[engine] = nil
         problems[engine] = nil
+        // What timed the words of the Transcribe models has no use once the last of them is gone.
+        if engine.wantsWordFiles, !Engine.allCases.contains(where: { $0.wantsWordFiles && has($0) }) { removeWordFiles() }
         told()
     }
 
@@ -456,6 +536,46 @@ final class Scribes: @unchecked Sendable {
             lock.lock()
             ready = nil
             lock.unlock()
+        }
+    }
+
+    /// The model now in memory, if there is one.
+    var loaded: Engine? {
+        lock.lock()
+        defer { lock.unlock() }
+        return ready
+    }
+
+    /// The model itself, loaded if it was not: for one that hears several stretches at once, which are given
+    /// to it straight and not through the queue. Nil when it could not be loaded.
+    func scribe(for engine: Engine) async -> Scribe? {
+        await withCheckedContinuation { answer in
+            work.async { [self] in
+                load(engine)
+                answer.resume(returning: self.engine == engine ? scribe : nil)
+            }
+        }
+    }
+
+    /// Comes back when every dictation waiting to be written has been: a recording lets them go first.
+    func turn() async {
+        await withCheckedContinuation { (answer: CheckedContinuation<Void, Never>) in
+            work.async { answer.resume() }
+        }
+    }
+
+    /// One stretch of a recording, no longer than the model takes at once. It waits its turn like a
+    /// dictation, so a dictation never waits for more than the stretch in hand.
+    func hear(_ sound: [Float], with engine: Engine, language: String?, tidy: Bool, timed: Bool) async -> Heard? {
+        await withCheckedContinuation { answer in
+            work.async { [self] in
+                load(engine)
+                guard self.engine == engine, let scribe else {
+                    answer.resume(returning: nil)
+                    return
+                }
+                answer.resume(returning: try? scribe.hear(sound[...], language: language, tidy: tidy, timed: timed))
+            }
         }
     }
 

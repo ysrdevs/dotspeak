@@ -1,3 +1,5 @@
+import Foundation
+
 /// The files of each model that can be fetched: where each is, how big, and what its SHA-256 must be.
 /// Written from what was downloaded and checked when the model was added: a file that differs is not used.
 extension Engine {
@@ -71,4 +73,40 @@ extension Engine {
         ModelFile("Decoder8.mlmodelc/weights/weight.bin", 134694720, "446fa29b20eaed08e58245ddae093dc958de82d1979c89dcddde1825c0f817f4"),
         ModelFile("vocab.json", 169401, "09485bf3f184e2905d0afc993c2b10bad2b746a201ba3e1fefa2c89306f11032"),
     ]
+}
+
+/// What times the words of the two Transcribe models: the part of Transcribe 2 Nano that hears where each
+/// piece of a word is said, converted with Scripts/convert, and the tables it reads by. The two models hear
+/// sound the same way and spell alike, so the one set of files times the words of both. It is not needed to
+/// write, and so is fetched apart from them and only when asked for.
+enum WordFiles {
+    /// The folder they are kept in, beside the models' own.
+    static let folderName = "transcribe2-words"
+    /// Where they are fetched from. Nil when there is nowhere yet.
+    static let source: String? = nil
+    /// The folder of the model they are published with.
+    static let publishedWith = "transcribe2-nano"
+    static let files: [ModelFile] = [
+        ModelFile("Timing8.mlmodelc/analytics/coremldata.bin", 243, "10bc6dd7028e41dca1b3e91dfaa54c8b106a0de7f8369b7b1796c54451efcd13"),
+        ModelFile("Timing8.mlmodelc/coremldata.bin", 571, "d3893fc25d04ee01c0bb33d6a129d9f1f72f841df7c41d2c624b08e3d2a26276"),
+        ModelFile("Timing8.mlmodelc/model.mil", 400701, "ef212f04eaf23d5a4e32fdc4a242a4782a0e67df4e0bebe87333e7affef029cf"),
+        ModelFile("Timing8.mlmodelc/weights/weight.bin", 159603456, "1ba4a61c370257fdba79f5e00853b223343fc2cba8dd3eedbd1835212c146c57"),
+        ModelFile("timing.json", 892755, "aaf133a49fe8c2c3ad399c2231cfd27c41fc87415b041914f01ba8ffdf4f73b5"),
+    ]
+
+    static var bytes: Int64 { files.reduce(0) { $0 + $1.size } }
+
+    /// "160 MB"
+    static var size: String { Words.megabytes(bytes) }
+
+    /// The places in the order they are tried, with the same debug switches as the models have.
+    static var sources: [ModelSource] {
+        if let override = App.environment["DOTSPEAK_MODEL_SOURCE"] {
+            let first = URL(string: override + publishedWith + "/").map { [ModelSource($0)] } ?? []
+            let second = App.environment["DOTSPEAK_MODEL_MIRROR"].flatMap { URL(string: $0 + publishedWith + "/") }.map { [ModelSource($0, flat: true)] } ?? []
+            return first + second
+        }
+        guard let first = source.flatMap({ URL(string: $0) }) else { return [] }
+        return [ModelSource(first)] + (URL(string: Engine.mirror + publishedWith + "/").map { [ModelSource($0, flat: true)] } ?? [])
+    }
 }

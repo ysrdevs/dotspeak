@@ -207,7 +207,21 @@ enum EngineSelfTest {
             check(problem == nil && kept(short, in: said ?? "") >= 0.9, "\(name): a dictation heard at 48 kHz comes back written down by the model")
             check(Scribes.shared.isReady(engine), "\(name): and stays loaded for the next one")
 
+            if engine.wantsWordFiles, Models.shared.canFetchWordFiles {
+                // What times its words is fetched apart from it, and only when asked for.
+                check(!engine.timesWords && !Models.shared.hasWordFiles, "\(name): it times no words until the files for that are fetched")
+                let came = await withCheckedContinuation { done in Models.shared.fetchWordFiles { done.resume(returning: $0) } }
+                check(came && Models.shared.hasWordFiles && engine.timesWords && !Models.shared.isFetchingWordFiles, "\(name): they arrive whole (\(WordFiles.size)), in a folder of their own")
+                let timed = try? await Transcriber.write(whole, with: engine, language: "en", tidy: true, timed: true)
+                let words = timed?.words ?? []
+                check(words.count >= 100 && words.map(\.text).joined(separator: " ") == timed?.text && zip(words, words.dropFirst()).allSatisfy { $0.end <= $1.start + 1e-6 },
+                      "\(name): and then every word has its time, without the model being loaded again (\(words.count) words)")
+            }
+
             Models.shared.remove(engine)
+            if engine.wantsWordFiles {
+                check(!Models.shared.hasWordFiles && !FileManager.default.fileExists(atPath: Models.wordsFolder.path), "\(name): the last Transcribe model gone, so is what timed its words")
+            }
             check(!Models.shared.has(engine) && !FileManager.default.fileExists(atPath: folder.path), "\(name): removed, its files are gone")
             check(Scribes.current(language: "en-US") == .mac, "\(name): and the Mac's own writes the next dictation")
             Preferences.shared.engine = .mac

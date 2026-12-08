@@ -76,6 +76,42 @@ A **snippet** is a text with a name. Say the name by itself, or "insert" and the
 
 ![The dictionary: words, and the ways they were heard](docs/dictionary.png)
 
+## For other apps and agents
+
+**Local server** in Settings lets other programs on this Mac hand Dotspeak a recording and get back what was said, written down by a model you have downloaded. It is off until you switch it on.
+
+- It listens to this Mac only, never to the network.
+- Every request must carry a token, which Dotspeak makes and keeps in the Keychain. Web pages are turned away, token or not.
+- It takes files, not the microphone: m4a, mp3, wav, aiff, caf, flac, mp4 and mov, up to four hours long.
+- An upload is deleted as soon as it has been written down, and nothing is added to History.
+
+**Set up a tool** copies the address, the token and ready commands. There are two ways in.
+
+An API in the shape of OpenAI's, so that tools made for that one work with this:
+
+```bash
+curl http://127.0.0.1:47824/v1/audio/transcriptions -H "Authorization: Bearer $TOKEN" -F file=@recording.m4a
+```
+
+| Field | |
+| --- | --- |
+| `file` | The recording. Or send JSON with `path`, the full path of a file already on this Mac. |
+| `response_format` | `json` (the default), `text`, `verbose_json`, `srt` or `vtt` |
+| `timestamp_granularities[]` | `word` adds the start and end of every word to `verbose_json` |
+| `model` | An id from `GET /v1/models`. Left out, or not one of Dotspeak's, it is the model chosen in Settings. |
+| `language` | Two letters, such as `en`. Left out, the model tells. |
+| `verbatim` | `true` keeps hesitations, where the model can |
+
+Parakeet times each word, to 80 ms. The Transcribe models give sentences with their times, and no words yet.
+
+And MCP at `/mcp`, for agents, with two tools: `transcribe` and `list_models`. `transcribe` takes a file's path, and can write its result to a file so that a long recording does not fill the conversation.
+
+```bash
+claude mcp add --transport http dotspeak http://127.0.0.1:47824/mcp --header "Authorization: Bearer $TOKEN"
+```
+
+A long recording is written down several stretches at a time, and a dictation goes ahead of it, so the dictation key goes on working meanwhile.
+
 ## Permissions
 
 | | Needed for | Without it |
@@ -97,6 +133,7 @@ In a password field the text is copied and not typed.
 - History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
 - Dotspeak watches for its one key. It does not read what you type.
 - The microphone is open only while Dotspeak is listening, and the panel shows when it is.
+- The local server is off unless you switch it on, and then answers this Mac alone.
 - Once a day Dotspeak asks GitHub which version is newest. That can be switched off. Apart from a model you ask for, it uses the network for nothing else.
 
 ## Build

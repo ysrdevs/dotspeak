@@ -264,6 +264,18 @@ final class Preferences {
         set { store.set(try? JSONEncoder().encode(newValue), for: "snippets") }
     }
 
+    /// Whether other programs on this Mac may ask the app to write recordings down.
+    var servesApps: Bool {
+        get { flag("servesApps", false) }
+        set { store.set(newValue, for: "servesApps") }
+    }
+
+    /// The port the local server last had, asked for again so that what was set up to use it goes on working.
+    var serverPort: Int {
+        get { overrides["serverPort"].flatMap(Int.init) ?? (store.object("serverPort") as? Int ?? LocalServer.usualPort) }
+        set { store.set(newValue, for: "serverPort") }
+    }
+
     /// Whether the page that greets a new user, and says what macOS will ask about, has been seen through.
     var welcomed: Bool {
         get { flag("welcomed", false) }

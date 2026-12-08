@@ -20,11 +20,18 @@ of 24 of 768) and 8 decoder layers instead of 4. Its results are in
 | `nano_modules.py` | The model rewritten as three fixed-shape torch modules (frontend, encoder, one decoder step) that take their weights from the original. Sizes come from the model's own config, so it serves both models. |
 | `export.py` | Downloads the weights, converts the three modules, writes `.mlpackage` and `.mlmodelc`. |
 | `make_spec.py` | Writes `spec.json`, `vocab.json`, `mel_filters.f32`. |
-| `quantize.py` | Writes the smaller weight variants: `Encoder8` and `Decoder8`, and with `--bits` `Encoder6` and `Encoder4`. |
+| `quantize.py` | Writes the smaller weight variants: `Encoder8` and `Decoder8`, with `--bits` `Encoder6` and `Encoder4`, and with `--only Timing` `Timing8` and `Timing6`. |
 | `reference.py` | Transcribes a WAV with the Core ML files only (numpy + coremltools). The one to port. |
 | `verify_torch.py` | Runs the original PyTorch model over a folder of clips. |
 | `verify_coreml.py` | Runs `reference.py` over the same clips, compares, times. |
 | `bench.swift` | The same loop in Swift, for timing, memory and a token check. Not part of the app. |
+| `timing_modules.py` | The word timestamp head as one more fixed-shape torch module: the subsampler, the first 9 encoder blocks and the head. |
+| `export_timing.py` | Converts it (`Timing`) and writes `timing.json`, the tables the word times need. |
+| `ctc_align.py` | The forced alignment in numpy. |
+| `reference_words.py` | `reference.py` plus the start and end of every word, with the Core ML files only. The one to port for word times. |
+| `verify_words_torch.py` | The original's word times for a folder of clips. |
+| `verify_words_coreml.py` | Runs `reference_words.py` over the same clips and compares. |
+| `words.swift` | `reference_words.py` in Swift, to check a port against and for timing. Not part of the app. |
 
 ## Environment
 
@@ -116,9 +123,127 @@ palettized weights, which are stored expanded). Checking every variant of the 2B
 model on every unit filled about 100 GB there; delete the folders of `python`
 and of the bench program when done.
 
-## Not converted
+## Word timestamps
 
-The two timestamp (alignment) heads of the model are not exported.
+The original times words with two heads on the encoder. The word timestamp head
+(CTC, 14965 classes) reads the output of the 9th encoder block and gives, for
+every 80 ms encoder frame, a score for each piece of a word; a forced alignment
+of the text against these scores says which frames each word takes. The word
+boundary head then moves each edge to a 10 ms position, from the output of
+block 19 (25 in the 2B model) and the mel features.
+
+`Encoder` and its variants hand out only what the decoder needs, not the output
+of block 9, so the times need a model file of their own. `Timing` is the
+subsampler, encoder blocks 1 to 9, the word timestamp head and a log-softmax. It
+takes the two outputs of `Frontend`, as the encoder does, and returns
+`ctc_logprobs`, `(1, 438, 14965)` float32: the original's 80 ms mode
+(`return_word_timestamp_logits=True`). It runs beside the encoder and decoder
+and changes nothing in the text. `timing.json` holds what the alignment needs
+besides: the constants, the CTC vocabulary and the merge tables of the two
+tokenizers (the same for both models), so no tokenizer library is needed.
+
+```sh
+python export_timing.py --out $OUT                        # Timing, timing.json   (half a minute)
+python quantize.py --models $OUT --only Timing            # Timing8
+python quantize.py --models $OUT --only Timing --bits 6   # Timing6
+
+python reference_words.py clip.wav --language en --encoder Encoder8 --decoder Decoder8 --decoder-units CPU_ONLY \
+    --timing Timing8 --timing-units CPU_ONLY
+
+python verify_words_torch.py  --clips $CLIPS --out torch_words.json
+python verify_words_coreml.py --clips $CLIPS --torch torch_words.json --encoder Encoder8 --decoder Decoder8 \
+    --decoder-units CPU_ONLY --timing Timing8 --timing-units CPU_ONLY --out coreml_words.json
+
+xcrun swiftc -O -o /tmp/transcribe-words words.swift
+/tmp/transcribe-words $OUT $CLIPS/en_17s.wav en verbatim 8 Timing8 CPU_ONLY
+```
+
+Add `--model 2b` for the 2B model, as above.
+
+The blocks of `Timing` are float16 like the encoder; the head (the last linear
+layer and the log-softmax) is float32, as the original keeps it. Its scores
+reach 5500 in the Nano test clips and pass 70000 in the 2B ones, more than
+float16 can hold (65504): an all-float16 `Timing` of the 2B model gave no
+number at all for such frames and put the last word of three clips 1.4 to 4.2 s
+off, and an all-float16 Nano one moved 2 % of the words by a frame on the CPU.
+The head's weight is stored in float16 and widened when the model is loaded.
+`Timing8` and `Timing6` store the weights of the nine blocks as an 8- or 6-bit
+palette and leave the head's weight alone: with it in 8 bits 4 % of the Nano
+test words moved by a frame, and with the blocks in 4 bits 39 % moved, some by
+half a second.
+
+The original aligns with `torchaudio.functional.forced_align`. torchaudio is not
+in the environment above; without it `verify_words_torch.py` uses `ctc_align.py`
+for that one step and says so. Run that way it gives the word times published in
+the repo's `tests/samples.json` (made with torchaudio) for every word of every
+repo clip, in both modes: 676 of 676 with Nano, 675 of 675 with the 2B model.
+
+Compared with PyTorch's 80 ms times, with the text from `Encoder8` (GPU) and
+`Decoder8` (CPU) and the runs of the text check (each clip in verbatim and
+clean mode, with the language given and with auto). In every run the token ids
+were the ones `reference.py` gives without the timing step. Runs whose text
+differs from PyTorch's have other words to time and are left out here: none of
+Nano's 80 runs on its 20 clips, 5 of its 148 on the 37 clips of the 2B model,
+5 of the 2B model's 148. In all the others the words were PyTorch's words and
+every one got its times. A word counts as the same when its start and its end
+both agree; the mean is over all starts and ends.
+
+| Nano | `.mlmodelc` | 20 clips: same words | Mean, worst | 37 clips: same words | Mean, worst |
+| --- | --- | --- | --- | --- | --- |
+| `Timing` (GPU) | 296 MB | 2940 of 2940 | 0, 0 ms | | |
+| `Timing8` (GPU) | 160 MB | 2936 | 0.05, 80 ms | 4058 of 4070 | 0.12, 80 ms |
+| `Timing8` (CPU) | | 2940 | 0, 0 ms | | |
+| `Timing8` (Neural Engine) | | 2940 | 0, 0 ms | | |
+| `Timing6` (GPU) | 126 MB | 2836 | 1.41, 80 ms | 3918 | 1.49, 80 ms |
+
+| 2B | `.mlmodelc` | 37 clips: same words | Mean, worst |
+| --- | --- | --- | --- |
+| `Timing` (GPU) | 788 MB | 4027 of 4029 | 0.02, 80 ms |
+| `Timing8` (GPU) | 414 MB | 3999 | 0.38, 240 ms |
+| `Timing8` (CPU) | | 3997 | 0.40, 240 ms |
+| `Timing8` (Neural Engine) | | 3979 | 0.73, 560 ms |
+| `Timing6` (GPU) | 320 MB | 3884 | 1.92, 560 ms |
+| Nano's `Timing8` (GPU) | 160 MB | 2996 | 12.2, 480 ms |
+
+The last row is Nano's file timing the 2B model's text, which works because the
+two models share the features and the CTC classes. It is another model, so a
+quarter of the words sit one frame from where the 2B model's own head puts them
+and a few further; measured against PyTorch's 10 ms times it is as near as the
+2B model's own `Timing8` (23.4 ms on average against 23.0).
+
+What the timing step costs, in Swift on the Mac Studio described below, for one
+35 s window:
+
+| `Timing8` | CPU_ONLY | CPU_AND_GPU | CPU_AND_NE |
+| --- | --- | --- | --- |
+| Nano: one window | 57 ms | 19 ms | 26 ms |
+| 2B: one window | 100 ms | 33 ms | 47 ms |
+| Nano: load, first time ever / later | 0.6 / 0.01 s | 0.4 / 0.07 s | 5.2 / 0.05 s |
+| 2B: load, first time ever / later | 1.2 / 0.01 s | 0.6 / 0.10 s | 7.1 / 0.05 s |
+| Nano: memory of its own it adds, peak | 145 MB | 310 MB | 70 MB |
+| 2B: memory of its own it adds, peak | 125 MB | 390 MB | 50 MB |
+
+Cutting the text into words and spelling them takes 0.5 ms, the alignment 1 ms
+(a full window, 104 words). For comparison, the text of that window takes
+0.39 s with Nano and 0.78 s with the 2B model. On the GPU the first call after
+every load takes 0.15 s longer. `Timing6` and the float16 `Timing` are for the
+CPU and the Neural Engine, where they behave as `Timing8`: on the GPU their peak
+resident memory is 2 GB for Nano and 5 to 6 GB for the 2B model, against 0.3 and
+0.7 GB for `Timing8` (compare `Encoder6` and `Encoder` under Memory below), and
+their first call takes 0.3 to 2 s.
+
+What to use: `Timing8`, on `cpuOnly` or `cpuAndNeuralEngine`. For the 2B model
+Nano's `Timing8` is the smaller choice, at the price shown in the table above.
+
+Dotspeak uses Nano's `Timing8` and `timing.json` for both models, on `cpuOnly`,
+kept in a folder of their own (`transcribe2-words`) and fetched only when word
+times are asked for in Settings. `Sources/Dotspeak/Speech/WordClock.swift` is
+`words.swift` as the app has it.
+
+Not converted: the word boundary head. Its 10 ms times would need 19 of the 24
+encoder blocks (25 of 48) a second time, or a replacement for `Encoder8` with
+two more outputs. In PyTorch the 80 ms times are on average 22 ms from the 10 ms
+ones in the Nano runs (at most 240 ms) and 23 ms in the 2B runs (at most 350 ms).
 
 ## The 2B model
 

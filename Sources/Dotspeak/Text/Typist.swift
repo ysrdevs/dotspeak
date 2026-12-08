@@ -23,8 +23,8 @@ enum Typist {
     private static let pretend = App.scratchHome != nil
     /// The clipboard: the Mac's own, or one nobody else sees in a scratch home.
     static let board: NSPasteboard = pretend ? .withUniqueName() : .general
-    /// Debug: what was typed in this run, oldest first.
-    private(set) static var typed: [String] = []
+    /// Lets scratch checks observe a simulated paste.
+    static var onPretendPaste: ((String) -> Void)?
     /// Debug: the character before a made-up cursor, for the space that goes before the text.
     static var pretendedBefore: Character?
     /// How long the text stays on the clipboard before the old content is put back.
@@ -46,24 +46,36 @@ enum Typist {
             return .copied
         }
         let whole = (needsSpace(before: text) ? " " : "") + text
-        let kept = contents()
+        // Several quick pastes share the clipboard from before the first one.
+        let kept: Kept
+        if let pendingRestore, pendingRestore.changeCount == board.changeCount {
+            kept = pendingRestore.items
+        } else {
+            kept = contents()
+        }
         board.clearContents()
         board.setString(whole, forType: .string)
         board.setData(Data(), forType: transient)
         board.setData(Data(), forType: generated)
         let mine = board.changeCount
-        typed.append(whole)
-        if !pretend { pressPaste() }
+        pendingRestore = (mine, kept)
+        if pretend {
+            onPretendPaste?(whole)
+        } else {
+            pressPaste()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + putBack) {
-            // Only when nothing else was copied meanwhile.
+            guard let pending = pendingRestore, pending.changeCount == mine else { return }
+            pendingRestore = nil
             guard board.changeCount == mine else { return }
-            restore(kept)
+            restore(pending.items)
         }
         return .typed
     }
 
     /// Puts text on the clipboard to stay.
     static func copy(_ text: String) {
+        pendingRestore = nil
         board.clearContents()
         board.setString(text, forType: .string)
     }
@@ -71,6 +83,7 @@ enum Typist {
     // MARK: The clipboard
 
     private typealias Kept = [[(NSPasteboard.PasteboardType, Data)]]
+    private static var pendingRestore: (changeCount: Int, items: Kept)?
 
     private static func contents() -> Kept {
         var total = 0

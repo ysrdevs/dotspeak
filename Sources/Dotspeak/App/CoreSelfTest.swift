@@ -5,6 +5,9 @@ import AppKit
 /// Mac's clipboard or asks macOS anything.
 @MainActor
 enum CoreSelfTest {
+    private static var pasteCount = 0
+    private static var lastPaste: String?
+
     private static func check(_ ok: Bool, _ what: String) { SelfTest.check(ok, what) }
 
     private static func wait(_ seconds: Double) async {
@@ -16,6 +19,15 @@ enum CoreSelfTest {
         keyLogic()
         words()
         panel()
+        Typist.onPretendPaste = { text in
+            pasteCount += 1
+            lastPaste = text
+        }
+        defer {
+            Typist.onPretendPaste = nil
+            lastPaste = nil
+            pasteCount = 0
+        }
         await clipboard()
         await dictation()
         history()
@@ -257,37 +269,43 @@ enum CoreSelfTest {
         Trust.pretend(true)
         Typist.pretendedBefore = nil
         Typist.copy("what was there")
-        check(Typist.type("Hello there.") == .typed && Typist.typed.last == "Hello there.", "typing: the text is pasted at the cursor")
+        check(Typist.type("Hello there.") == .typed && lastPaste == "Hello there.", "typing: the text is pasted at the cursor")
         check(board.string(forType: .string) == "Hello there." && board.types?.contains(NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) == true, "typing: it is on the clipboard for that moment, marked to be left out of clipboard histories")
         await wait(0.3)
         check(board.string(forType: .string) == "what was there", "typing: what was on the clipboard before is put back")
 
+        _ = Typist.type("First quick paste.")
+        _ = Typist.type("Second quick paste.")
+        await wait(0.3)
+        check(board.string(forType: .string) == "what was there", "typing: consecutive pastes restore the clipboard from before either one")
+
         _ = Typist.type("Second.")
-        Typist.copy("copied meanwhile")
+        board.clearContents()
+        board.setString("copied meanwhile", forType: .string)
         await wait(0.3)
         check(board.string(forType: .string) == "copied meanwhile", "typing: something copied meanwhile is left alone")
 
         Typist.pretendedBefore = "d"
         _ = Typist.type("Next")
-        check(Typist.typed.last == " Next", "typing: after a word a space goes first")
+        check(lastPaste == " Next", "typing: after a word a space goes first")
         _ = Typist.type(", and more")
-        check(Typist.typed.last == ", and more", "typing: no space before a comma")
+        check(lastPaste == ", and more", "typing: no space before a comma")
         Typist.pretendedBefore = "("
         _ = Typist.type("Inside")
-        check(Typist.typed.last == "Inside", "typing: no space after an opening bracket")
+        check(lastPaste == "Inside", "typing: no space after an opening bracket")
         Typist.pretendedBefore = " "
         _ = Typist.type("After")
-        check(Typist.typed.last == "After", "typing: no second space after a space")
+        check(lastPaste == "After", "typing: no second space after a space")
         Typist.pretendedBefore = "d"
         Preferences.shared.spacesBefore = false
         _ = Typist.type("Plain")
-        check(Typist.typed.last == "Plain", "typing: no space when the setting is off")
+        check(lastPaste == "Plain", "typing: no space when the setting is off")
         Preferences.shared.spacesBefore = true
         Typist.pretendedBefore = nil
 
         Trust.pretend(false)
-        let count = Typist.typed.count
-        check(Typist.type("Kept for pasting") == .copied && Typist.typed.count == count, "typing: without the permission nothing is pasted")
+        let count = pasteCount
+        check(Typist.type("Kept for pasting") == .copied && pasteCount == count, "typing: without the permission nothing is pasted")
         await wait(0.3)
         check(board.string(forType: .string) == "Kept for pasting", "typing: the text stays on the clipboard then")
         Trust.pretend(true)
@@ -312,7 +330,7 @@ enum CoreSelfTest {
         let hud = Hud.shared
 
         // Held and let go, with the shortcut.
-        var typed = Typist.typed.count
+        var typed = pasteCount
         Hotkeys.fired(1, pressed: true)
         check(dictation.state == .listening && Hotkeys.pretendedEscape, "dictation: the shortcut going down starts listening, and escape is the app's meanwhile")
         await wait(0.5)
@@ -320,7 +338,7 @@ enum CoreSelfTest {
         Hotkeys.fired(1, pressed: false)
         check(dictation.state == .writing, "dictation: letting go ends the listening")
         await wait(0.15)
-        check(dictation.state == .idle && Typist.typed.count == typed + 1 && Typist.typed.last == "Hello, this is a test.", "dictation: what was said is typed, tidied")
+        check(dictation.state == .idle && pasteCount == typed + 1 && lastPaste == "Hello, this is a test.", "dictation: what was said is typed, tidied")
         let newest = History.shared.entries.first
         check(newest?.text == "Hello, this is a test." && newest?.heard == Listener.madeUp && newest?.words == 5 && newest?.copied == false, "dictation: it is in the history, with what was heard")
         check(dictation.message?.title == "TYPED" && hud.view.word.display.text == "TYPED" && !Hotkeys.pretendedEscape, "dictation: the panel says Typed, and escape is given back")
@@ -329,7 +347,7 @@ enum CoreSelfTest {
         check(dictation.message == nil && !hud.isShown, "dictation: the panel goes away by itself")
 
         // Tapped twice: listening with nothing held.
-        typed = Typist.typed.count
+        typed = pasteCount
         Hotkeys.fired(1, pressed: true)
         Hotkeys.fired(1, pressed: false)
         Hotkeys.fired(1, pressed: true)
@@ -341,14 +359,14 @@ enum CoreSelfTest {
         check(dictation.state == .locked, "dictation: the next press ends it only when the key comes up")
         Hotkeys.fired(1, pressed: false)
         await wait(0.15)
-        check(dictation.state == .idle && Typist.typed.count == typed + 1, "dictation: then it is typed")
+        check(dictation.state == .idle && pasteCount == typed + 1, "dictation: then it is typed")
 
         // One tap alone.
-        typed = Typist.typed.count
+        typed = pasteCount
         Hotkeys.fired(1, pressed: true)
         Hotkeys.fired(1, pressed: false)
         await wait(0.7)
-        check(dictation.state == .idle && Typist.typed.count == typed && dictation.message == nil && !hud.isShown, "dictation: one tap alone types nothing and says nothing")
+        check(dictation.state == .idle && pasteCount == typed && dictation.message == nil && !hud.isShown, "dictation: one tap alone types nothing and says nothing")
 
         // Escape.
         Hotkeys.fired(1, pressed: true)
@@ -357,7 +375,7 @@ enum CoreSelfTest {
         check(dictation.state == .idle && dictation.message?.title == "CANCELLED" && !Hotkeys.pretendedEscape, "dictation: escape calls it off")
         Hotkeys.fired(1, pressed: false)
         await wait(0.15)
-        check(Typist.typed.count == typed && dictation.state == .idle, "dictation: and nothing is typed")
+        check(pasteCount == typed && dictation.state == .idle, "dictation: and nothing is typed")
 
         // The held key waits a moment before the microphone opens.
         let watcher = KeyWatcher.shared
@@ -377,9 +395,9 @@ enum CoreSelfTest {
         check(dictation.begun == begun + 1 && dictation.state == .listening, "dictation: fn held does")
         watcher.feed(keyCode: 63, flags: 0, key: .fn, code: 63)
         await wait(0.15)
-        check(dictation.state == .idle && Typist.typed.count == typed + 1, "dictation: and letting go types it")
+        check(dictation.state == .idle && pasteCount == typed + 1, "dictation: and letting go types it")
         begun = dictation.begun
-        typed = Typist.typed.count
+        typed = pasteCount
         watcher.feed(keyCode: 63, flags: 0x800000, key: .fn, code: 63)
         watcher.feed(keyCode: 63, flags: 0, key: .fn, code: 63)
         watcher.feed(keyCode: 63, flags: 0x800000, key: .fn, code: 63)
@@ -388,15 +406,15 @@ enum CoreSelfTest {
         watcher.feed(keyCode: 63, flags: 0x800000, key: .fn, code: 63)
         watcher.feed(keyCode: 63, flags: 0, key: .fn, code: 63)
         await wait(0.15)
-        check(dictation.state == .idle && Typist.typed.count == typed + 1, "dictation: and the next press types it")
+        check(dictation.state == .idle && pasteCount == typed + 1, "dictation: and the next press types it")
 
         // From the menu.
-        typed = Typist.typed.count
+        typed = pasteCount
         dictation.toggle()
         check(dictation.state == .locked && AppMenu.build().items.first?.title == "Finish Dictation", "dictation: the menu starts one with nothing held")
         dictation.toggle()
         await wait(0.15)
-        check(dictation.state == .idle && Typist.typed.count == typed + 1 && AppMenu.build().items.first?.title == "Start Dictation", "dictation: and ends it")
+        check(dictation.state == .idle && pasteCount == typed + 1 && AppMenu.build().items.first?.title == "Start Dictation", "dictation: and ends it")
 
         // Words of the user's own, and a saved text.
         Preferences.shared.terms = [Term(write: "Dotspeak", heard: ["dot speak"])]
@@ -405,18 +423,18 @@ enum CoreSelfTest {
         dictation.toggle()
         dictation.toggle()
         await wait(0.15)
-        check(Typist.typed.last == "Dotspeak is ready. Best,\nSam", "dictation: the dictionary and the snippets are used")
+        check(lastPaste == "Dotspeak is ready. Best,\nSam", "dictation: the dictionary and the snippets are used")
         Preferences.shared.terms = []
         Preferences.shared.snippets = []
 
         // Nothing said.
         let kept = History.shared.entries.count
-        typed = Typist.typed.count
+        typed = pasteCount
         Listener.madeUp = "um"
         dictation.toggle()
         dictation.toggle()
         await wait(0.15)
-        check(dictation.message?.title == "NOTHING HEARD" && Typist.typed.count == typed && History.shared.entries.count == kept, "dictation: nothing said is nothing typed and nothing kept")
+        check(dictation.message?.title == "NOTHING HEARD" && pasteCount == typed && History.shared.entries.count == kept, "dictation: nothing said is nothing typed and nothing kept")
         Listener.madeUp = "hello comma this is a test period"
 
         // Without the permission to type, the text is left on the clipboard.
@@ -426,6 +444,18 @@ enum CoreSelfTest {
         await wait(0.15)
         check(dictation.message?.title == "COPIED" && History.shared.entries.first?.copied == true && Typist.board.string(forType: .string) == "Hello, this is a test.", "dictation: where it may not type, the text is copied and the panel says so")
         Trust.pretend(true)
+
+        let oldLimit = Preferences.shared.historyLimit
+        Preferences.shared.historyLimit = 0
+        History.shared.trim()
+        Listener.madeUp = "scratch only period"
+        dictation.toggle()
+        dictation.toggle()
+        await wait(0.15)
+        History.shared.load()
+        let file = App.home.appendingPathComponent("history.json")
+        check(lastPaste == "Scratch only." && History.shared.entries.isEmpty && !FileManager.default.fileExists(atPath: file.path), "dictation: with history off the words are still pasted and no history survives a reload")
+        Preferences.shared.historyLimit = oldLimit
 
         // The microphone: asked for at the first dictation, and never listened to without a yes.
         begun = dictation.begun

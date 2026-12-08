@@ -2,6 +2,8 @@
 
 Hold a key, speak, and the words are typed where the cursor is. Free and open source, for macOS 26 or later.
 
+[dotspeak.app](https://dotspeak.app)
+
 The speech is written down on this Mac: by macOS's own recognition, or by a model you choose. Dotspeak has no account and no dependencies.
 
 ![The Dotspeak panel while listening: a meter, the word LISTENING, a clock and the words heard so far](docs/panel.png)

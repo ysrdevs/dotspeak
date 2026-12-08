@@ -34,7 +34,12 @@ final class PillButton: NSView {
     var title: String { didSet { redraw() } }
     private let label = CATextLayer()
     private var hovering = false { didSet { redraw() } }
-    private var pressed = false { didSet { redraw() } }
+    private var pressed = false {
+        didSet {
+            redraw()
+            if pressed != oldValue { Motion.press(layer, down: pressed) }
+        }
+    }
     private var tracking: NSTrackingArea?
 
     static let height: CGFloat = 26
@@ -101,7 +106,7 @@ final class PillButton: NSView {
         withoutAnimation {
             label.string = title
             label.foregroundColor = RGB(0x101113).cg()
-            layer?.backgroundColor = Look.accent.mixed(with: pressed ? .black : .white, pressed ? 0.12 : (hovering ? 0.14 : 0)).cg()
         }
+        layer?.glide("backgroundColor", to: Look.accent.mixed(with: pressed ? .black : .white, pressed ? 0.12 : (hovering ? 0.14 : 0)).cg())
     }
 }

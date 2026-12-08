@@ -1,4 +1,5 @@
 import AppKit
+import NaturalLanguage
 
 /// Where the app keeps what it must remember, and what it is called.
 enum App {
@@ -168,10 +169,31 @@ final class Preferences {
         set { store.set(newValue?.saved ?? "", for: "shortcut") }
     }
 
-    /// The language that is spoken, as "en-US", or nil for the Mac's own.
+    /// The language that is spoken, as "en-US", nil for the Mac's own, or `anyLanguage` for whatever is spoken.
     var language: String? {
         get { (overrides["language"] ?? store.object("language") as? String).flatMap { $0.isEmpty ? nil : $0 } }
         set { store.set(newValue ?? "", for: "language") }
+    }
+
+    /// Kept in place of a language when the model is to tell which one is spoken.
+    static let anyLanguage = "auto"
+
+    var tellsLanguage: Bool { language == Self.anyLanguage }
+
+    /// The language the Mac's own recognition listens in. It cannot tell one from another, so whatever is
+    /// spoken is heard as the Mac's own language.
+    var heardLanguage: String? { tellsLanguage ? nil : language }
+
+    /// The language of a text, as "de", for the rules: the one that was chosen, or the one the text is in.
+    func language(of text: String) -> String {
+        let own = Locale.current.identifier
+        guard tellsLanguage else { return language ?? own }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        // A few words can be read as many languages: unless the text is long enough or the answer is all but
+        // certain, the Mac's own language is the likeliest.
+        guard let best = recognizer.languageHypotheses(withMaximum: 1).first else { return own }
+        return best.value >= 0.99 || (best.value >= 0.85 && text.count >= 16) ? best.key.rawValue : own
     }
 
     /// What writes the words down. A model that is chosen but not on this Mac leaves the work to the Mac's own.
@@ -212,7 +234,7 @@ final class Preferences {
 
     /// Whether the panel shows the words while they are spoken. Without them it is one short line.
     var showsWords: Bool {
-        get { flag("showsWords", true) }
+        get { flag("showsWords", false) }
         set { store.set(newValue, for: "showsWords") }
     }
 
@@ -249,8 +271,11 @@ final class Preferences {
     }
 
     /// What the rules go by, as the settings now stand.
-    var rules: Rules.Options {
-        Rules.Options(cleanUp: cleansUp, commands: obeysCommands, language: language ?? Locale.current.identifier, terms: terms, snippets: snippets)
+    var rules: Rules.Options { rules(for: "") }
+
+    /// The same for one text, whose language is found when none was chosen.
+    func rules(for text: String) -> Rules.Options {
+        Rules.Options(cleanUp: cleansUp, commands: obeysCommands, language: language(of: text), terms: terms, snippets: snippets)
     }
 
     /// Things the app notes for itself, such as when it last looked for a new version.

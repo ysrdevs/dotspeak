@@ -13,7 +13,7 @@ The speech is written down on this Mac: by macOS's own recognition, or by a mode
 - **⌃⌥Space** starts and finishes a dictation too, and needs no permission.
 - **esc** cancels, and nothing is typed.
 
-A small panel at the bottom of the screen shows that Dotspeak is listening and the words as they are heard. It can sit under the menu bar instead, and with the words switched off it is one short line. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
+A small panel at the bottom of the screen shows that Dotspeak is listening. It is one short line; **Words as you speak** in Settings adds the words as they are heard, as in the picture above. The panel can sit under the menu bar instead. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
 
 The text goes in by paste. Whatever was on the clipboard is put back a moment later, and clipboard managers are told to leave the dictation out.
 
@@ -28,7 +28,13 @@ The text goes in by paste. Whatever was on the clipboard is put back a moment la
 | Transcribe 2 Nano | Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese | 448 MB |
 | Transcribe 2 | The same 14 | 2.1 GB |
 
-In Settings, **Models** has a Download button for each, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
+The first time it opens, Dotspeak shows the three models with a Download button each, and recommends Transcribe 2 Nano: the smallest and the fastest. You can go on without one. **Introduction** in Settings shows it again.
+
+![The introduction's last page: the three models, one in use, one downloading and one not yet downloaded](docs/models.png)
+
+In Settings, **Models** has a Download button for each too, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
+
+**Language** can be a language, the Mac's own, or **Automatic**. With Automatic a model tells which of its languages is spoken, one dictation at a time. macOS's own recognition cannot do that, and listens for the Mac's language.
 
 With a model chosen, the panel still shows macOS's words while you speak. When you let go, the model writes the text from the whole recording, which takes well under a second for most dictations. If the model does not know the language chosen, or fails, macOS's words are typed.
 

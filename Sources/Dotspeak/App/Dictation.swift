@@ -231,7 +231,7 @@ final class Dictation {
         startTicking()
         let preferences = Preferences.shared
         engine = Scribes.current(language: preferences.language)
-        listener.begin(language: preferences.language, microphone: preferences.microphone, terms: preferences.terms.map(\.write), engine: engine, tidy: preferences.cleansUp)
+        listener.begin(language: preferences.heardLanguage, tells: preferences.tellsLanguage, microphone: preferences.microphone, terms: preferences.terms.map(\.write), engine: engine, tidy: preferences.cleansUp)
         changed()
     }
 
@@ -269,7 +269,7 @@ final class Dictation {
     }
 
     private func write(_ said: String, seconds: Double) {
-        let text = Rules.apply(said, Preferences.shared.rules)
+        let text = Rules.apply(said, Preferences.shared.rules(for: said))
         state = .idle
         heard = ""
         note = ""

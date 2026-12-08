@@ -498,7 +498,9 @@ enum CoreSelfTest {
         check(root.history.menu(for: History.shared.entries[0]).items.map(\.title) == ["Copy", "Copy What Was Heard", "", "Delete"], "history page: a dictation can be copied, as typed or as heard, and deleted")
         root.history.live[0]?.copy.action?()
         check(Typist.board.string(forType: .string) == Demo.said[0].text, "history page: its button copies it")
+        let stays = root.history.live[1]
         root.history.live[0]?.delete.action?()
+        check(stays != nil && root.history.live[0] === stays, "history page: a dictation that stays keeps its row, so it can travel up")
         check(History.shared.entries.count == 8 && root.history.live[0]?.text.stringValue == Demo.said[1].text, "history page: its other button deletes it")
         root.history.confirmClear()
         check(History.shared.entries.isEmpty && root.history.live.isEmpty && root.history.clear.isHidden, "history page: clearing leaves nothing")
@@ -508,9 +510,11 @@ enum CoreSelfTest {
         let dictionary = root.dictionary
         check(dictionary.rows.count == 5 && dictionary.rows[0].detail.stringValue == "Also heard as dot speak, dots peak", "dictionary: the words are listed with how they were heard")
         check(!dictionary.save(), "dictionary: an empty word is not kept")
+        let kept = dictionary.rows[0]
         dictionary.first.text = " Xcode "
         dictionary.second.text = "ex code, , x code"
         check(dictionary.save() && Preferences.shared.terms.first == Preferences.shared.terms.first(where: { $0.write == "Xcode" }) && Preferences.shared.terms.first?.heard == ["ex code", "x code"], "dictionary: a new word goes first, with its other hearings")
+        check(dictionary.rows[1] === kept && dictionary.rows[0].name.stringValue == "Xcode", "dictionary: the words that were there keep their rows under it")
         check(dictionary.rows.count == 6 && dictionary.first.text.isEmpty && Rules.apply("open ex code", Preferences.shared.rules) == "Open Xcode", "dictionary: and is used from then on")
         if let id = Preferences.shared.terms.first?.id {
             dictionary.edit(id)
@@ -558,15 +562,26 @@ enum CoreSelfTest {
         settings.commands.press()
         check(!Preferences.shared.obeysCommands && Rules.apply("hello comma", Preferences.shared.rules) == "Hello comma", "settings: spoken punctuation can be switched off by itself")
         settings.commands.press()
-        check(Preferences.shared.panelAtBottom && Preferences.shared.showsWords, "settings: the panel starts at the bottom, with the words")
+        check(Preferences.shared.panelAtBottom && !Preferences.shared.showsWords, "settings: the panel starts at the bottom, as one short line")
         settings.bottom.press()
         settings.words.press()
-        check(!Preferences.shared.panelAtBottom && !Preferences.shared.showsWords, "settings: it can sit under the menu bar, and without the words")
+        check(!Preferences.shared.panelAtBottom && Preferences.shared.showsWords, "settings: it can sit under the menu bar, and show the words")
         settings.bottom.press()
         settings.words.press()
         settings.choose(language: "en-GB")
         check(Preferences.shared.language == "en-GB" && settings.language.title == Listener.languageName("en-GB"), "settings: a language can be chosen")
+        settings.choose(language: Preferences.anyLanguage)
+        check(Preferences.shared.tellsLanguage && Preferences.shared.heardLanguage == nil && settings.language.title == "Automatic", "settings: the language can be left to a model to tell")
+        var tells = SettingsPane.languageWords(Preferences.anyLanguage, writer: .mac)
+        check(tells.warns && tells.words == "Needs a model: until then, the Mac's language", "settings: which the Mac's own cannot do, and the line says so")
+        tells = SettingsPane.languageWords(Preferences.anyLanguage, writer: .nano)
+        check(!tells.warns && tells.words == "Transcribe 2 Nano tells which one is spoken", "settings: and with a model, the line names it")
+        check(Engine.nano.writes(Preferences.anyLanguage) && Engine.parakeet.writes(Preferences.anyLanguage) && !Engine.nano.writes("th-TH"), "engines: a model is used for whatever is spoken, though not for a language it does not know")
+        check(Preferences.shared.language(of: "Guten Morgen, ich möchte bitte einen Tisch für vier Personen reservieren.").hasPrefix("de"), "settings: the rules then go by the language the text is in")
+        settings.choose(language: "en-GB")
+        check(Preferences.shared.language(of: "Guten Morgen, ich möchte bitte einen Tisch reservieren.") == "en-GB" && !Preferences.shared.tellsLanguage, "settings: and by the chosen one otherwise")
         settings.choose(language: nil)
+        check(!SettingsPane.languageWords(nil, writer: .mac).warns, "settings: the Mac's language needs no model")
         check(SettingsPane.keepWords(0) == "None" && SettingsPane.keepWords(200) == "200 dictations", "settings: how much history is kept reads None or a count")
         engines(settings)
 
@@ -591,8 +606,38 @@ enum CoreSelfTest {
         check(welcome.shownRows.count == 2, "welcome: the 🌐 key has no line when another key is held")
         Preferences.shared.holdKey = .fn
         check(PermissionControl.globeWords(2) == "Shows emoji" && PermissionControl.globeWords(3) == "Starts macOS dictation", "welcome: it says what macOS does with the 🌐 key")
+        check(welcome.step == .hello && welcome.start.title == "Continue" && welcome.back.isHidden, "welcome: it begins with what Dotspeak does, and a way on")
+        check(WelcomePane.moment(at: 0.1).heard.isEmpty && WelcomePane.moment(at: 3).state == .listening && !WelcomePane.moment(at: 3).heard.isEmpty
+              && WelcomePane.moment(at: 4.5).state == .writing && WelcomePane.moment(at: 6).typed && WelcomePane.moment(at: 7.5).state == .listening,
+              "welcome: its panel listens, writes, says Typed and begins again")
+        welcome.start.action?()
+        check(welcome.step == .access && !welcome.back.isHidden && !Preferences.shared.welcomed, "welcome: then what macOS asks about, with a way back")
+        welcome.start.action?()
+        check(welcome.step == .models && welcome.start.title == "Get Started" && welcome.dots.current == 2, "welcome: then the models, on the last page")
+        check(welcome.modelRows.map(\.model) == [.nano, .transcribe, .parakeet] && !welcome.modelRows[0].badge.isHidden && welcome.modelRows[1].badge.isHidden,
+              "welcome: the two Transcribe models and Parakeet, the Nano one recommended")
+        check(ModelIntroRow.about(.nano) == "The fastest. 14 languages." && ModelIntroRow.about(.transcribe) == "Very fast and accurate. 14 languages." && ModelIntroRow.about(.parakeet) == "Fast and accurate. 25 European languages.",
+              "welcome: each says what it is good at")
+        let nano = welcome.modelRows[0]
+        check(nano.words == "Download, 448 MB" && !nano.get.isHidden && nano.bar.isHidden, "welcome: a model that is not here has its size and a button")
+        nano.show(.fetching(0.437))
+        check(nano.words == "Downloading, 43%" && nano.get.isHidden && !nano.bar.isHidden && !nano.stop.isHidden && nano.percent.display.text == "43%", "welcome: while it arrives, a bar of dots, how far, and a way to stop")
+        check(DotBar.lit(0) == 0 && DotBar.lit(0.5) == DotBar.columns / 2 && DotBar.lit(0.999) == DotBar.columns - 1 && DotBar.lit(1) == DotBar.columns, "welcome: the bar is full only when the download is whole")
+        nano.show(.here(inUse: true))
+        check(nano.words == "In use" && nano.bar.isHidden && nano.use.isHidden, "welcome: and once here, it is in use")
+        nano.show(.here(inUse: false))
+        check(nano.words == "On this Mac" && !nano.use.isHidden, "welcome: one that is here and not in use can be chosen")
+        nano.show(.absent(canFetch: true, problem: "The download stopped"))
+        check(nano.about.stringValue == "The download stopped" && nano.get.title == "Try Again", "welcome: a download that stopped says so and can be tried again")
+        welcome.refreshModels()
+        welcome.back.action?()
+        check(welcome.step == .access, "welcome: Back goes back a page")
+        welcome.go(to: .models)
         welcome.start.action?()
         check(Preferences.shared.welcomed && root.pane == .history, "welcome: Get Started leads to the history")
+        root.showIntroduction()
+        check(root.pane == .welcome && root.welcome.step == .hello, "welcome: Settings can show it again from the start")
+        root.show(.history)
         Trust.pretend(true)
         MicPermission.pretend(.granted)
 

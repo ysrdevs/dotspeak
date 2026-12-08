@@ -29,7 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Once the app has been set up, the language is loaded ahead of the first dictation. Nothing is
         // listened to and nothing is fetched for it.
         if Preferences.shared.welcomed {
-            Listener.warmUp(language: Preferences.shared.language)
+            Listener.warmUp(language: Preferences.shared.heardLanguage)
             // A model that was chosen is loaded too, so that the first dictation does not wait for it.
             Scribes.shared.prepare(Scribes.current(language: Preferences.shared.language))
         }

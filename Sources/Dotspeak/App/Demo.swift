@@ -3,8 +3,8 @@ import AppKit
 /// A made-up morning of dictating, for pictures and checks. Nothing of anybody's real words is in it.
 @MainActor
 enum Demo {
-    /// DOTSPEAK_DEMO names the scene: history, empty, dictionary, snippets, settings, welcome, hud,
-    /// hud-locked, hud-typed, hud-copied, hud-short.
+    /// DOTSPEAK_DEMO names the scene: history, empty, dictionary, snippets, settings, welcome, welcome-access,
+    /// welcome-models, hud, hud-locked, hud-typed, hud-copied, hud-short.
     static let scene = App.environment["DOTSPEAK_DEMO"] ?? "history"
 
     /// The time on the made-up Mac's clock, today: pictures taken on different days then say the same.
@@ -55,17 +55,25 @@ enum Demo {
     static func stage() -> NSView {
         HistoryPane.now = { Demo.clock }
         if scene.hasPrefix("hud") { return hud() }
-        if scene != "empty", scene != "welcome" { fill() }
+        if scene != "empty", !scene.hasPrefix("welcome") { fill() }
         let pane: RootView.Pane
         switch scene {
         case "dictionary": pane = .dictionary
         case "snippets": pane = .snippets
         case "settings": pane = .settings
-        case "welcome": pane = .welcome
+        case "welcome", "welcome-access", "welcome-models": pane = .welcome
         default: pane = .history
         }
+        if scene == "welcome-models" { pretendModels() }
         MainWindow.shared.show(pane)
+        if scene == "welcome-access" { MainWindow.shared.root.welcome.go(to: .access, moving: false) }
+        if scene == "welcome-models" { MainWindow.shared.root.welcome.go(to: .models, moving: false) }
         return MainWindow.shared.root
+    }
+
+    /// The models as a picture shows them: one in use, one on its way, one not asked for.
+    static func pretendModels() {
+        WelcomePane.pretended = [.nano: .here(inUse: true), .transcribe: .fetching(0.43), .parakeet: .absent(canFetch: true, problem: nil)]
     }
 
     private static func hud() -> NSView {

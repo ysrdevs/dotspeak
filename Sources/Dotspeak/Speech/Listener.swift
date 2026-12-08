@@ -45,6 +45,7 @@ final class Listener: @unchecked Sendable {
     /// A language's name for a button: "English (United States)", or the Mac's own when none is chosen.
     static func languageName(_ language: String?) -> String {
         guard let language else { return "Mac's Language" }
+        if language == Preferences.anyLanguage { return "Automatic" }
         return Locale.current.localizedString(forIdentifier: language) ?? language
     }
 
@@ -82,13 +83,14 @@ final class Listener: @unchecked Sendable {
 
     // MARK: A dictation
 
-    func begin(language: String?, microphone: String?, terms: [String], engine: Engine = .mac, tidy: Bool = true) {
+    /// `tells` leaves it to the model to tell which language is spoken.
+    func begin(language: String?, tells: Bool = false, microphone: String?, terms: [String], engine: Engine = .mac, tidy: Bool = true) {
         guard Self.real else {
             pretend()
             return
         }
         queue.async { [self] in
-            reset(language: language, engine: engine, tidy: tidy)
+            reset(language: language, tells: tells, engine: engine, tidy: tidy)
             guard openMicrophone(microphone) else { return }
             guard engine == .mac || Self.showsWords else { return }
             starting = true
@@ -96,7 +98,7 @@ final class Listener: @unchecked Sendable {
         }
     }
 
-    private func reset(language: String?, engine: Engine, tidy: Bool) {
+    private func reset(language: String?, tells: Bool = false, engine: Engine, tidy: Bool) {
         ended = false
         finals = ""
         passing = ""
@@ -104,7 +106,8 @@ final class Listener: @unchecked Sendable {
         sound = []
         resampler = nil
         scribe = engine
-        spoken = language
+        // A model is told the language, the Mac's own when none was chosen, and nothing when it is to tell.
+        spoken = tells ? nil : language ?? Locale.current.identifier
         self.tidy = tidy
     }
 

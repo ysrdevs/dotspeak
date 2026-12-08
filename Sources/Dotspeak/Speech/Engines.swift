@@ -77,7 +77,7 @@ enum Engine: String, CaseIterable {
     var size: String { Words.megabytes(bytes) }
 
     func writes(_ language: String?) -> Bool {
-        guard let languages else { return true }
+        guard let languages, language != Preferences.anyLanguage else { return true }
         let code = Locale(identifier: language ?? Locale.current.identifier).language.languageCode?.identifier ?? "en"
         return languages.contains(code)
     }
@@ -269,6 +269,24 @@ final class Models: NSObject {
 
     func stop(_ engine: Engine) {
         tasks[engine]?.cancel()
+    }
+
+    /// Makes a model the one that writes the words down. One that is not on this Mac is fetched first and
+    /// takes over when it has arrived whole. `done` is called when that is settled either way.
+    func take(_ engine: Engine, then done: @escaping () -> Void = {}) {
+        if has(engine) {
+            Preferences.shared.engine = engine
+            if engine == .mac { Scribes.shared.forget() } else { Scribes.shared.prepare(engine) }
+            done()
+        } else {
+            fetch(engine) { arrived in
+                if arrived {
+                    Preferences.shared.engine = engine
+                    Scribes.shared.prepare(engine)
+                }
+                done()
+            }
+        }
     }
 
     /// Takes a model's files off this Mac.

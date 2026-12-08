@@ -34,9 +34,26 @@ final class GlyphView: NSView {
     }
 }
 
-/// A place to type a line or a few, in a dark well.
+/// A text field that says when typing in it starts.
+final class FocusField: NSTextField {
+    var onFocus: () -> Void = {}
+
+    override func becomeFirstResponder() -> Bool {
+        let took = super.becomeFirstResponder()
+        if took { onFocus() }
+        return took
+    }
+}
+
+/// A place to type a line or a few, in a dark well. Its edge lights up while it is typed in.
 final class FieldBox: FlippedView, NSTextFieldDelegate {
-    let field = NSTextField()
+    let field = FocusField()
+    private(set) var focused = false {
+        didSet {
+            guard focused != oldValue else { return }
+            layer?.glide("borderColor", to: focused ? Look.accent.cg(0.75) : RGB.white.cg(0.1), over: Motion.smooth)
+        }
+    }
     let lines: Int
     var onChange: () -> Void = {}
     var onReturn: () -> Void = {}
@@ -58,6 +75,7 @@ final class FieldBox: FlippedView, NSTextFieldDelegate {
         field.textColor = Look.text.ns()
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [.font: Look.font(13), .foregroundColor: Look.tertiary.ns()])
         field.delegate = self
+        field.onFocus = { [weak self] in self?.focused = true }
         field.setAccessibilityLabel(placeholder)
         if lines > 1 {
             field.usesSingleLineMode = false
@@ -90,6 +108,8 @@ final class FieldBox: FlippedView, NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ notification: Notification) { onChange() }
+
+    func controlTextDidEndEditing(_ notification: Notification) { focused = false }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
         guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
@@ -129,7 +149,9 @@ final class HistoryRow: HoverView {
         copy.isHidden = true
         delete.isHidden = true
         copy.action = { [weak self] in
-            if let entry = self?.entry { Typist.copy(entry.text) }
+            guard let self, let entry = self.entry else { return }
+            Typist.copy(entry.text)
+            self.copy.confirm()
         }
         delete.action = { [weak self] in
             if let entry = self?.entry { History.shared.remove(entry.id) }
@@ -158,8 +180,8 @@ final class HistoryRow: HoverView {
     }
 
     override func hoverChanged() {
-        copy.isHidden = !hovering
-        delete.isHidden = !hovering
+        Motion.fade(copy, shown: hovering)
+        Motion.fade(delete, shown: hovering)
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -196,6 +218,9 @@ final class HistoryPane: FlippedView {
     private let how = Make.label(size: 13, color: Look.secondary)
     /// Only the rows that can be seen exist: a long history costs nothing to open.
     private(set) var live: [Int: HistoryRow] = [:]
+    /// The rows of a moment ago, by the dictation they show: one that is still there keeps its row.
+    private var spare: [String: HistoryRow] = [:]
+    private var wasEmpty: Bool?
 
     /// Debug: what counts as now, so a picture says the same on any day.
     static var now: () -> Date = { Date() }
@@ -242,12 +267,46 @@ final class HistoryPane: FlippedView {
         how.isHidden = !empty
         let way = Sidebar.howTo()
         how.stringValue = way.dots == "NO KEY SET" ? "Choose a key in Settings, then hold it in any app and speak." : "\(AppMenu.hint.replacingOccurrences(of: "Or hold", with: "Hold"))."
-        // What is shown may have changed under the same places.
-        live.values.forEach { $0.removeFromSuperview() }
+        // What is shown may have changed under the same places. A dictation that is still there keeps its row, so
+        // that it can travel to its new place; a new one arrives, and one that has gone fades out.
+        let moving = Motion.on && window != nil && wasEmpty != nil
+        var was: [String: CGRect] = [:]
+        for row in live.values {
+            guard let id = row.entry?.id else { row.removeFromSuperview(); continue }
+            spare[id] = row
+            was[id] = row.frame
+        }
         live = [:]
         needsLayout = true
         layoutSubtreeIfNeeded()
         place()
+        for row in spare.values {
+            if moving { Motion.remove(row) } else { row.removeFromSuperview() }
+        }
+        let gone = !spare.isEmpty
+        spare = [:]
+        let turned = wasEmpty != empty
+        wasEmpty = empty
+        guard moving else { return }
+        if turned {
+            if empty {
+                Motion.enter(glyph)
+                Motion.enter(none, after: 0.05)
+                Motion.enter(how, after: 0.1)
+            } else {
+                Motion.enter(scroll, from: 0)
+            }
+        }
+        guard !was.isEmpty else { return }
+        for row in live.values {
+            guard let id = row.entry?.id else { continue }
+            if let old = was[id] {
+                Motion.travel(row, from: old, after: gone ? 0.05 : 0)
+            } else {
+                // The rows under a new one make room first.
+                Motion.enter(row, from: row.frame.minY < 1 ? -8 : 0, after: 0.1)
+            }
+        }
     }
 
     /// Makes the rows that can be seen, and lets go of the ones that cannot.
@@ -265,6 +324,10 @@ final class HistoryPane: FlippedView {
         let now = Self.now()
         for index in first...last {
             let row = live[index] ?? {
+                if let row = spare.removeValue(forKey: entries[index].id) {
+                    live[index] = row
+                    return row
+                }
                 let row = HistoryRow()
                 row.onMenu = { [weak self] entry, event, view in
                     guard let self else { return }
@@ -358,12 +421,12 @@ final class EntryRow: HoverView {
     override func mouseDown(with event: NSEvent) { onClick() }
 
     override func hoverChanged() {
-        delete.isHidden = !hovering
+        Motion.fade(delete, shown: hovering)
         paint()
     }
 
     private func paint() {
-        withoutAnimation { layer?.backgroundColor = selected ? Look.button.cg() : (hovering ? Look.button.cg(0.45) : nil) }
+        layer?.glide("backgroundColor", to: Look.button.cg(selected ? 1 : (hovering ? 0.45 : 0)))
     }
 
     override func layout() {
@@ -401,6 +464,7 @@ final class EntryPane: FlippedView {
     private(set) var rows: [EntryRow] = []
     /// The one being changed, when one is.
     private(set) var editing: String?
+    private var drawn = false
 
     init(_ kind: Kind) {
         self.kind = kind
@@ -460,22 +524,47 @@ final class EntryPane: FlippedView {
         case .snippets:
             entries = preferences.snippets.map { ($0.id, $0.trigger, Self.oneLine($0.text)) }
         }
-        rows.forEach { $0.removeFromSuperview() }
+        // One that is still there keeps its row and travels to its place; a new one arrives; one that went fades.
+        let moving = Motion.on && window != nil && drawn
+        var old: [String: EntryRow] = [:]
+        var was: [String: CGRect] = [:]
+        for row in rows {
+            old[row.id] = row
+            was[row.id] = row.frame
+        }
         rows = entries.map { entry in
-            let row = EntryRow(id: entry.id)
+            let row = old.removeValue(forKey: entry.id) ?? {
+                let row = EntryRow(id: entry.id)
+                row.onClick = { [weak self] in self?.edit(entry.id) }
+                row.delete.action = { [weak self] in self?.remove(entry.id) }
+                list.addSubview(row)
+                return row
+            }()
             row.name.stringValue = entry.name
             row.detail.stringValue = entry.detail
             row.selected = entry.id == editing
             row.setAccessibilityLabel(entry.detail.isEmpty ? entry.name : "\(entry.name). \(entry.detail)")
-            row.onClick = { [weak self] in self?.edit(entry.id) }
-            row.delete.action = { [weak self] in self?.remove(entry.id) }
-            list.addSubview(row)
+            row.needsLayout = true
             return row
         }
-        none.isHidden = !rows.isEmpty
+        let gone = !old.isEmpty
+        for row in old.values {
+            if moving { Motion.remove(row) } else { row.removeFromSuperview() }
+        }
+        if moving { Motion.fade(none, shown: rows.isEmpty, over: Motion.smooth) } else { none.isHidden = !rows.isEmpty }
         add.title = editing == nil ? "Add" : "Save"
-        cancel.isHidden = editing == nil
+        if moving { Motion.fade(cancel, shown: editing != nil) } else { cancel.isHidden = editing == nil }
         needsLayout = true
+        drawn = true
+        guard moving else { return }
+        layoutSubtreeIfNeeded()
+        for row in rows {
+            if let old = was[row.id] {
+                Motion.travel(row, from: old, after: gone ? 0.05 : 0)
+            } else {
+                Motion.enter(row, from: -8, after: was.isEmpty ? 0 : 0.1)
+            }
+        }
     }
 
     /// Puts one into the fields to be changed.
@@ -511,7 +600,10 @@ final class EntryPane: FlippedView {
         let preferences = Preferences.shared
         switch kind {
         case .terms:
-            guard !name.isEmpty else { return false }
+            guard !name.isEmpty else {
+                Motion.refuse(first)
+                return false
+            }
             let heard = second.text.split(separator: ",").map { Self.trimmed(String($0)) }.filter { !$0.isEmpty }
             var terms = preferences.terms
             if let index = terms.firstIndex(where: { $0.id == editing }) ?? terms.firstIndex(where: { $0.write.caseInsensitiveCompare(name) == .orderedSame }) {
@@ -523,7 +615,10 @@ final class EntryPane: FlippedView {
             preferences.terms = terms
         case .snippets:
             let text = second.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, !text.isEmpty else { return false }
+            guard !name.isEmpty, !text.isEmpty else {
+                Motion.refuse(name.isEmpty ? first : second)
+                return false
+            }
             var snippets = preferences.snippets
             if let index = snippets.firstIndex(where: { $0.id == editing }) ?? snippets.firstIndex(where: { $0.trigger.caseInsensitiveCompare(name) == .orderedSame }) {
                 snippets[index].trigger = name
@@ -603,6 +698,7 @@ final class ShortcutField: NSView {
         wantsLayer = true
         layer?.cornerRadius = 8
         layer?.borderWidth = 1
+        layer?.borderColor = RGB.white.cg(0.1)
         label.fontSize = 13
         label.font = Look.font(13, .medium)
         label.alignmentMode = .center
@@ -706,9 +802,24 @@ final class ShortcutField: NSView {
             label.string = words
             label.foregroundColor = (recording ? Look.accent : (shortcut == nil ? Look.tertiary : (taken ? Look.red : Look.label))).cg()
             layer?.backgroundColor = Look.well.cg()
-            layer?.borderColor = recording ? Look.accent.cg() : RGB.white.cg(0.1)
         }
-        clear.isHidden = recording || shortcut == nil
+        layer?.glide("borderColor", to: recording ? Look.accent.cg() : RGB.white.cg(0.1), over: Motion.smooth)
+        // While it waits for keys the words breathe, so the field is seen to be waiting.
+        if recording, Motion.on {
+            if label.animation(forKey: "wait") == nil {
+                let wait = CABasicAnimation(keyPath: "opacity")
+                wait.fromValue = 1
+                wait.toValue = 0.45
+                wait.duration = 0.7
+                wait.autoreverses = true
+                wait.repeatCount = .infinity
+                wait.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                label.add(wait, forKey: "wait")
+            }
+        } else {
+            label.removeAnimation(forKey: "wait")
+        }
+        Motion.fade(clear, shown: !(recording || shortcut == nil))
     }
 }
 
@@ -719,6 +830,9 @@ final class SettingRow: FlippedView {
     let control: NSView?
     private let rule = CALayer.plain()
     var ruled = true { didSet { rule.isHidden = !ruled } }
+    /// How far along something is, from nothing to one, as a lit line along the foot of the row. Nil is no line.
+    var progress: Double? { didSet { if progress != oldValue { placeBar(moving: oldValue != nil) } } }
+    private let bar = CALayer.plain()
 
     static let height: CGFloat = 46
 
@@ -733,12 +847,34 @@ final class SettingRow: FlippedView {
         if let control { addSubview(control) }
         rule.backgroundColor = RGB.white.cg(0.06)
         layer?.addSublayer(rule)
+        bar.anchorPoint = .zero
+        bar.cornerRadius = 1
+        bar.isHidden = true
+        layer?.addSublayer(bar)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private func placeBar(moving: Bool) {
+        let size = CGSize(width: ((bounds.width - 32) * min(max(progress ?? 0, 0), 1)).rounded(), height: 2)
+        withoutAnimation {
+            bar.isHidden = progress == nil
+            bar.backgroundColor = Look.accent.cg()
+            bar.position = CGPoint(x: 16, y: bounds.height - 2)
+        }
+        if moving, progress != nil {
+            bar.glide("bounds", to: NSValue(rect: CGRect(origin: .zero, size: size)), over: 0.3)
+        } else {
+            withoutAnimation {
+                bar.removeAnimation(forKey: "glide.bounds")
+                bar.bounds = CGRect(origin: .zero, size: size)
+            }
+        }
+    }
+
     override func layout() {
         super.layout()
+        placeBar(moving: false)
         var right = bounds.width - 16
         if let control {
             let size = (control as? MenuButton).map { CGSize(width: min($0.fitting, bounds.width * 0.55), height: MenuButton.height) }
@@ -806,8 +942,10 @@ final class SettingsPane: FlippedView {
     let login = DotSwitch(help: "Open at login")
     let updates = DotSwitch(help: "Look for updates daily")
     let check = QuietButton("Check Now")
+    let intro = QuietButton("Show Again")
     private var holdRow: SettingRow?
     private var engineRow: SettingRow?
+    private var languageRow: SettingRow?
     private var shortcutRow: SettingRow?
     private var historyRow: SettingRow?
     private var globeRow: SettingRow?
@@ -828,7 +966,18 @@ final class SettingsPane: FlippedView {
     final class Swatchlike: NSView {
         var action: (() -> Void)?
         let accent: Accent
-        var isOn = false { didSet { needsLayout = true } }
+        var isOn = false {
+            didSet {
+                guard isOn != oldValue else { return }
+                layer?.glide("borderColor", to: isOn ? Look.text.cg() : RGB.white.cg(0), over: 0.2)
+                guard isOn, Motion.on else { return }
+                // The chosen colour jumps a little as it is taken.
+                let pop = Motion.spring("transform.scale", stiffness: 520, damping: 18)
+                pop.fromValue = 0.7
+                pop.toValue = 1
+                disc.add(pop, forKey: "pop")
+            }
+        }
         private let disc = CALayer.plain()
 
         init(_ accent: Accent) {
@@ -852,7 +1001,7 @@ final class SettingsPane: FlippedView {
             withoutAnimation {
                 layer?.cornerRadius = bounds.height / 2
                 layer?.borderWidth = 2
-                layer?.borderColor = isOn ? Look.text.cg() : RGB.white.cg(0)
+                if layer?.animation(forKey: "glide.borderColor") == nil { layer?.borderColor = isOn ? Look.text.cg() : RGB.white.cg(0) }
                 disc.frame = bounds.insetBy(dx: 4, dy: 4)
                 disc.cornerRadius = disc.bounds.height / 2
                 disc.backgroundColor = accent.rgb.cg()
@@ -890,7 +1039,12 @@ final class SettingsPane: FlippedView {
 
         language.action = { [weak self] button in
             let chosen = Preferences.shared.language
-            var items: [NSMenuItem] = [ActionItem(Listener.languageName(nil), checked: chosen == nil) { self?.choose(language: nil) }, .separator()]
+            let any = Preferences.anyLanguage
+            var items: [NSMenuItem] = [
+                ActionItem(Listener.languageName(any), checked: chosen == any) { self?.choose(language: any) },
+                ActionItem(Listener.languageName(nil), checked: chosen == nil) { self?.choose(language: nil) },
+                .separator(),
+            ]
             items += Listener.languages.map { id in
                 ActionItem(Listener.languageName(id), checked: chosen == id) { self?.choose(language: id) }
             }
@@ -916,9 +1070,11 @@ final class SettingsPane: FlippedView {
         }
         let engineLine = SettingRow("Written down by", control: engine)
         engineRow = engineLine
+        let languageLine = SettingRow("Language", detail: "Written down on this Mac", control: language)
+        languageRow = languageLine
         add("Speech", [
             engineLine,
-            SettingRow("Language", detail: "Written down on this Mac", control: language),
+            languageLine,
             SettingRow("Microphone", control: microphone),
         ], side: 0)
 
@@ -983,6 +1139,7 @@ final class SettingsPane: FlippedView {
         }
         updates.onChange = { Preferences.shared.checksForUpdates = $0 }
         check.action = { Updates.check(byHand: true) }
+        intro.action = { MainWindow.shared.root.showIntroduction() }
         let strip = FlippedView(frame: CGRect(x: 0, y: 0, width: CGFloat(Accent.allCases.count) * 26 - 4, height: 22))
         for (index, accent) in Accent.allCases.enumerated() {
             let swatch = Swatchlike(accent)
@@ -1003,6 +1160,7 @@ final class SettingsPane: FlippedView {
             SettingRow("Colour", control: strip),
             SettingRow("Look for updates daily", control: updates),
             SettingRow("Updates", control: check),
+            SettingRow("Introduction", control: intro),
         ], side: 1)
 
         for name in [Notification.Name.shortcutsChanged, .trustChanged, History.changed, Models.changed] {
@@ -1063,17 +1221,7 @@ final class SettingsPane: FlippedView {
     /// Chooses what writes the words down. A model that is not on this Mac is fetched first and takes over
     /// when it has arrived whole.
     func choose(_ engine: Engine) {
-        if Models.shared.has(engine) {
-            Preferences.shared.engine = engine
-            if engine == .mac { Scribes.shared.forget() } else { Scribes.shared.prepare(engine) }
-        } else {
-            Models.shared.fetch(engine) { [weak self] arrived in
-                guard arrived else { return }
-                Preferences.shared.engine = engine
-                Scribes.shared.prepare(engine)
-                self?.refresh()
-            }
-        }
+        Models.shared.take(engine) { [weak self] in self?.refresh() }
         refresh()
     }
 
@@ -1119,9 +1267,18 @@ final class SettingsPane: FlippedView {
         }
     }
 
+    /// What the line under "Language" says, and whether it is a warning. Only a model can tell languages apart.
+    static func languageWords(_ language: String?, writer: Engine) -> (words: String, warns: Bool) {
+        guard language == Preferences.anyLanguage else { return ("Written down on this Mac", false) }
+        if writer == .mac { return ("Needs a model: until then, the Mac's language", true) }
+        return ("\(writer.title) tells which one is spoken", false)
+    }
+
     func choose(language id: String?) {
         Preferences.shared.language = id
-        if MicPermission.state == .granted { Listener.warmUp(language: id) }
+        if MicPermission.state == .granted { Listener.warmUp(language: Preferences.shared.heardLanguage) }
+        // A model that does not know the Mac's language can still be the one that tells.
+        Scribes.shared.prepare(Scribes.current(language: id))
         refresh()
     }
 
@@ -1151,6 +1308,7 @@ final class SettingsPane: FlippedView {
                                        canFetch: models.canFetch(model), problem: models.problems[model])
             row.detail.stringValue = said.words
             row.detail.textColor = (said.warns ? Look.red : Look.secondary).ns()
+            row.progress = models.isFetching(model) ? models.progress[model] ?? 0 : nil
             modelButtons[model]?.show(use: said.canUse, act: said.move.rawValue, enabled: said.enabled)
         }
         // A model that was chosen and has since gone from this Mac leaves the work to the Mac's own.
@@ -1162,6 +1320,9 @@ final class SettingsPane: FlippedView {
         engineRow?.detail.stringValue = said.words
         engineRow?.detail.textColor = (said.warns ? Look.red : Look.secondary).ns()
         language.title = Listener.languageName(preferences.language)
+        let tells = Self.languageWords(preferences.language, writer: Scribes.current(language: preferences.language))
+        languageRow?.detail.stringValue = tells.words
+        languageRow?.detail.textColor = (tells.warns ? Look.red : Look.secondary).ns()
         microphone.title = Mics.title(for: preferences.microphone)
         cleans.isOn = preferences.cleansUp
         commands.isOn = preferences.obeysCommands

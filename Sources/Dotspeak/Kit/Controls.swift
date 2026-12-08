@@ -111,25 +111,32 @@ final class MenuButton: NSView {
         withoutAnimation {
             label.string = title
             label.foregroundColor = (isEnabled ? Look.label : Look.tertiary).cg()
-            layer?.backgroundColor = (hovering && isEnabled ? Look.buttonHover : Look.button).cg()
             glyph.isHidden = !arrows
             glyph.contentsScale = dotScale
             glyph.contents = NSImage.symbol("chevron.up.chevron.down", pointSize: 8, weight: .bold, color: Look.secondary.ns(), scale: dotScale)
         }
+        layer?.glide("backgroundColor", to: (hovering && isEnabled ? Look.buttonHover : Look.button).cg())
     }
 }
 
 /// A small display of lit dots as a view.
 final class DotDisplayView: NSView {
     let display = DotDisplayLayer()
+    /// The unlit dots, which stay as they are while the lit ones change.
+    private let ground = DotDisplayLayer()
+    var showsGrid = true { didSet { ground.isHidden = !showsGrid } }
 
     init(columns: Int, pitch: CGFloat = Look.displayPitch, align: Dots.Align = .left) {
         super.init(frame: .zero)
         wantsLayer = true
-        display.columns = columns
-        display.pitch = pitch
-        display.align = align
-        layer?.addSublayer(display)
+        for layer in [ground, display] {
+            layer.columns = columns
+            layer.pitch = pitch
+            layer.align = align
+            self.layer?.addSublayer(layer)
+        }
+        display.unlit = nil
+        ground.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "hidden": NSNull()]
         setFrameSize(display.size)
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.display.redraw() }
@@ -143,9 +150,12 @@ final class DotDisplayView: NSView {
     override func layout() {
         super.layout()
         withoutAnimation {
-            display.contentsScale = dotScale
-            display.frame = CGRect(origin: .zero, size: display.size)
+            for layer in [ground, display] {
+                layer.contentsScale = dotScale
+                layer.frame = CGRect(origin: .zero, size: display.size)
+            }
         }
+        ground.redraw()
         display.redraw()
     }
 
@@ -158,15 +168,49 @@ final class DotDisplayView: NSView {
         if let lit, display.lit != lit { display.lit = lit }
         display.set(text)
     }
+
+    /// Sets the words, and when they are new ones writes them on from the left, as a display of dots would.
+    func write(_ text: String, lit: RGB? = nil) {
+        let fresh = text.uppercased() != display.text.uppercased()
+        set(text, lit: lit)
+        guard fresh, !text.isEmpty, Motion.on else { return }
+        let cover = CALayer()
+        cover.backgroundColor = RGB.white.cg()
+        cover.anchorPoint = .zero
+        cover.frame = CGRect(origin: .zero, size: display.size)
+        display.mask = cover
+        // As long as the words, and no longer: a short word is there sooner.
+        let wide = min(display.size.width, CGFloat(text.count * 6 + 4) * display.pitch)
+        let wipe = CABasicAnimation(keyPath: "bounds.size.width")
+        wipe.fromValue = 0
+        wipe.toValue = wide
+        wipe.duration = 0.1 + Double(wide / display.size.width) * 0.22
+        wipe.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.display.mask === cover else { return }
+                    self.display.mask = nil
+                }
+            }
+        }
+        cover.add(wipe, forKey: "wipe")
+        CATransaction.commit()
+    }
 }
 
 /// A switch: a short track with a knob, lit in the accent when on.
 final class DotSwitch: NSView {
     var onChange: ((Bool) -> Void)?
-    var isOn: Bool { didSet { if isOn != oldValue { redraw(animated: true) } } }
+    /// A switch moves when it is pressed, and is simply the other way round when the app sets it.
+    var isOn: Bool { didSet { if isOn != oldValue { redraw(animated: byHand) } } }
+    private var byHand = false
     var isEnabled = true { didSet { redraw(animated: false) } }
-    private let track = CALayer()
-    private let knob = CALayer()
+    private let track = CALayer.plain()
+    private let knob = CALayer.plain()
+    /// The knob grows a little towards the other side while the pointer holds it.
+    private var held = false { didSet { if held != oldValue { redraw(animated: true) } } }
 
     static let size = CGSize(width: 34, height: 20)
 
@@ -194,9 +238,10 @@ final class DotSwitch: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
     override var intrinsicContentSize: NSSize { Self.size }
 
-    override func mouseDown(with event: NSEvent) {}
+    override func mouseDown(with event: NSEvent) { if isEnabled { held = true } }
 
     override func mouseUp(with event: NSEvent) {
+        held = false
         guard isEnabled, bounds.insetBy(dx: -6, dy: -6).contains(convert(event.locationInWindow, from: nil)) else { return }
         press()
     }
@@ -204,7 +249,9 @@ final class DotSwitch: NSView {
     /// Does what a click does. Also for checks.
     func press() {
         guard isEnabled else { return }
+        byHand = true
         isOn.toggle()
+        byHand = false
         onChange?(isOn)
     }
 
@@ -215,14 +262,28 @@ final class DotSwitch: NSView {
 
     private func redraw(animated: Bool) {
         setAccessibilityValue(isOn ? "on" : "off")
-        CATransaction.begin()
-        CATransaction.setAnimationDuration(animated && !Look.still ? 0.16 : 0)
-        CATransaction.setDisableActions(!animated || Look.still)
-        track.frame = CGRect(origin: .zero, size: Self.size)
-        track.backgroundColor = (isOn ? Look.accent : Look.buttonHover).cg(isEnabled ? 1 : 0.4)
-        knob.frame = CGRect(x: isOn ? Self.size.width - 18 : 2, y: 2, width: 16, height: 16)
-        knob.backgroundColor = (isOn ? RGB(0x101113) : Look.secondary).cg()
-        CATransaction.commit()
+        let wide: CGFloat = held ? 21 : 16
+        let place = CGRect(x: isOn ? Self.size.width - 2 - wide : 2, y: 2, width: wide, height: 16)
+        let fill = (isOn ? Look.accent : Look.buttonHover).cg(isEnabled ? 1 : 0.4)
+        let ink = (isOn ? RGB(0x101113) : Look.secondary).cg()
+        withoutAnimation { track.frame = CGRect(origin: .zero, size: Self.size) }
+        guard animated, Motion.on else {
+            withoutAnimation {
+                for key in ["glide.backgroundColor", "settle.position", "settle.bounds"] {
+                    track.removeAnimation(forKey: key)
+                    knob.removeAnimation(forKey: key)
+                }
+                track.backgroundColor = fill
+                knob.frame = place
+                knob.backgroundColor = ink
+            }
+            return
+        }
+        track.glide("backgroundColor", to: fill, over: 0.2)
+        knob.glide("backgroundColor", to: ink, over: 0.2)
+        // The knob crosses like something with a little weight: quick, and just past its place before it settles.
+        knob.settle("position", to: NSValue(point: CGPoint(x: place.midX, y: place.midY)), stiffness: 620, damping: 34)
+        knob.settle("bounds", to: NSValue(rect: CGRect(origin: .zero, size: place.size)), stiffness: 620, damping: 40)
     }
 }
 
@@ -235,7 +296,12 @@ final class QuietButton: NSView {
     private let label = CATextLayer()
     private let glyph = CALayer.plain()
     private var hovering = false { didSet { redraw() } }
-    private var pressed = false { didSet { redraw() } }
+    private var pressed = false {
+        didSet {
+            redraw()
+            if pressed != oldValue { Motion.press(layer, down: pressed) }
+        }
+    }
     private var tracking: NSTrackingArea?
 
     static let height: CGFloat = 26
@@ -311,13 +377,13 @@ final class QuietButton: NSView {
         withoutAnimation {
             label.string = title
             label.foregroundColor = ink.cg()
-            layer?.backgroundColor = (pressed ? Look.buttonHover.mixed(with: .white, 0.08) : hovering && isEnabled ? Look.buttonHover : Look.button).cg()
             glyph.isHidden = symbol == nil
             if let symbol {
                 glyph.contentsScale = dotScale
                 glyph.contents = NSImage.symbol(symbol, pointSize: 11, weight: .semibold, color: (isEnabled ? Look.secondary.mixed(with: .white, hovering ? 0.5 : 0.2) : Look.tertiary).ns(), scale: dotScale)
             }
         }
+        layer?.glide("backgroundColor", to: (pressed ? Look.buttonHover.mixed(with: .white, 0.08) : hovering && isEnabled ? Look.buttonHover : Look.button).cg())
     }
 }
 

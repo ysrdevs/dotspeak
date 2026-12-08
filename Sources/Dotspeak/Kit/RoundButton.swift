@@ -12,8 +12,16 @@ final class RoundButton: NSView {
     private let disc = CALayer()
     private let glyph = CALayer()
     private var hovering = false { didSet { redraw() } }
-    private var pressed = false { didSet { redraw() } }
+    private var pressed = false {
+        didSet {
+            redraw()
+            if pressed != oldValue { Motion.press(layer, down: pressed, to: 0.88) }
+        }
+    }
     private var tracking: NSTrackingArea?
+    /// A symbol shown for a moment in place of the usual one, to say the thing was done.
+    private var done: String? { didSet { redraw() } }
+    private var doneCount = 0
 
     init(symbol: String, help: String, action: (() -> Void)? = nil) {
         self.symbol = symbol
@@ -73,16 +81,38 @@ final class RoundButton: NSView {
         return true
     }
 
+    /// Shows a tick in the lit colour for a moment.
+    func confirm(_ symbol: String = "checkmark") {
+        doneCount += 1
+        let mine = doneCount
+        swap()
+        done = symbol
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self, self.doneCount == mine else { return }
+            self.swap()
+            self.done = nil
+        }
+    }
+
+    /// Lets the next change of symbol fade in.
+    private func swap() {
+        guard Motion.on else { return }
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = 0.16
+        glyph.add(fade, forKey: "swap")
+    }
+
     private func redraw() {
         let scale = dotScale
-        let ink: NSColor = isOn ? Look.accent.ns() : (hovering ? Look.text.ns() : Look.secondary.ns())
+        let ink: NSColor = isOn || done != nil ? Look.accent.ns() : (hovering ? Look.text.ns() : Look.secondary.ns())
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.12)
         disc.backgroundColor = (pressed ? Look.buttonHover.mixed(with: .white, 0.08) : hovering ? Look.buttonHover : Look.button).cg(isOn && !hovering ? 0.9 : 1)
         CATransaction.commit()
         withoutAnimation {
             glyph.contentsScale = scale
-            glyph.contents = NSImage.symbol(symbol, pointSize: pointSize, weight: weight, color: ink, scale: scale)
+            glyph.contents = NSImage.symbol(done ?? symbol, pointSize: pointSize, weight: weight, color: ink, scale: scale)
         }
     }
 }

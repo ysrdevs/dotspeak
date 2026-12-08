@@ -33,7 +33,18 @@ final class NavRow: HoverView {
     private let name: NSTextField
     let count = Make.label(size: 11.5, color: Look.tertiary)
     var onClick: () -> Void = {}
-    var selected = false { didSet { if selected != oldValue { redraw() } } }
+    var selected = false {
+        didSet {
+            guard selected != oldValue else { return }
+            if Motion.on {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = Motion.quick
+                glyph.add(fade, forKey: "swap")
+            }
+            redraw()
+        }
+    }
 
     static let height: CGFloat = 32
 
@@ -80,8 +91,9 @@ final class NavRow: HoverView {
     }
 
     func redraw() {
+        // The one that is chosen is marked by the side bar, with a patch that travels from row to row.
+        layer?.glide("backgroundColor", to: Look.button.cg(hovering && !selected ? 0.5 : 0))
         withoutAnimation {
-            layer?.backgroundColor = selected ? Look.button.cg() : (hovering ? Look.button.cg(0.5) : nil)
             glyph.contentsScale = dotScale
             glyph.contents = NSImage.symbol(symbol, pointSize: 12, weight: .medium, color: (selected ? Look.accent : Look.secondary).ns(), scale: dotScale)
         }
@@ -104,15 +116,22 @@ final class Sidebar: FlippedView {
     let hint = Make.label(size: 11.5, color: Look.secondary)
     let setup = QuietButton("Finish Setup")
     var onChoose: (RootView.Pane) -> Void = { _ in }
+    /// The patch behind the row that is chosen.
+    private let chosen = CALayer.plain()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = Look.well.cg()
+        chosen.backgroundColor = Look.button.cg()
+        chosen.cornerRadius = 8
+        chosen.zPosition = -1
+        chosen.opacity = 0
+        layer?.addSublayer(chosen)
         hint.maximumNumberOfLines = 2
         hint.lineBreakMode = .byWordWrapping
         hint.cell?.wraps = true
-        key.display.unlit = nil
+        key.showsGrid = false
         for row in rows {
             row.onClick = { [weak self] in self?.onChoose(row.pane) }
             addSubview(row)
@@ -150,7 +169,31 @@ final class Sidebar: FlippedView {
     }
 
     var selected: RootView.Pane? {
-        didSet { rows.forEach { $0.selected = $0.pane == selected } }
+        didSet {
+            rows.forEach { $0.selected = $0.pane == selected }
+            if selected != oldValue { mark(moving: true) }
+        }
+    }
+
+    /// Puts the patch behind the chosen row: by travelling there when it was behind another, and at once otherwise.
+    private func mark(moving: Bool) {
+        guard let row = rows.first(where: { $0.pane == selected }), row.frame.width > 0 else {
+            chosen.glide("opacity", to: Float(0))
+            return
+        }
+        let place = row.frame
+        if moving, chosen.opacity > 0, Motion.on {
+            chosen.settle("position", to: NSValue(point: place.center), stiffness: 560, damping: 36)
+            chosen.settle("bounds", to: NSValue(rect: CGRect(origin: .zero, size: place.size)))
+        } else if chosen.frame != place {
+            // Only when it is not there already: laying the side bar out again must not stop it on its way.
+            withoutAnimation {
+                chosen.removeAnimation(forKey: "settle.position")
+                chosen.removeAnimation(forKey: "settle.bounds")
+                chosen.frame = place
+            }
+        }
+        chosen.glide("opacity", to: Float(1))
     }
 
     func refresh() {
@@ -178,6 +221,7 @@ final class Sidebar: FlippedView {
         for (index, row) in rows.enumerated() {
             row.frame = CGRect(x: 10, y: Self.top + CGFloat(index) * (NavRow.height + 2), width: bounds.width - 20, height: NavRow.height)
         }
+        mark(moving: false)
         var y = bounds.height - 18
         if !setup.isHidden {
             y -= QuietButton.height
@@ -228,9 +272,32 @@ final class RootView: FlippedView {
     override var acceptsFirstResponder: Bool { true }
 
     func show(_ pane: Pane) {
-        if pane != self.pane { window?.makeFirstResponder(self) }
+        let changed = pane != self.pane
+        if changed { window?.makeFirstResponder(self) }
+        // The first time it begins at the greeting. The way back to the set-up leads to what is still missing.
+        if changed, pane == .welcome {
+            welcome.go(to: Preferences.shared.welcomed && Setup.missing ? .access : .hello, moving: false)
+        }
         self.pane = pane
         refresh()
+        // A page comes up into its place, so that a change of page is seen to be one.
+        if changed { Motion.enter(view(for: pane)) }
+    }
+
+    /// The introduction from its first page, for somebody who has been through it before.
+    func showIntroduction() {
+        show(.welcome)
+        welcome.go(to: .hello, moving: false)
+    }
+
+    func view(for pane: Pane) -> NSView {
+        switch pane {
+        case .history: return history
+        case .dictionary: return dictionary
+        case .snippets: return snippets
+        case .settings: return settings
+        case .welcome: return welcome
+        }
     }
 
     func refresh() {

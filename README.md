@@ -1,0 +1,127 @@
+# Dotspeak
+
+Hold a key, speak, and the words are typed where the cursor is. Free and open source, for macOS 26 or later.
+
+The speech is written down on this Mac: by macOS's own recognition, or by a model you choose. Dotspeak has no account and no dependencies.
+
+![The Dotspeak panel while listening: a meter, the word LISTENING, a clock and the words heard so far](docs/panel.png)
+
+## How to use it
+
+- **Hold fn** and speak. Let go, and the text is typed into whatever app is in front.
+- **Tap fn twice** to go on with nothing held. Tap once more to finish.
+- **⌃⌥Space** starts and finishes a dictation too, and needs no permission.
+- **esc** cancels, and nothing is typed.
+
+A small panel at the bottom of the screen shows that Dotspeak is listening and the words as they are heard. It can sit under the menu bar instead, and with the words switched off it is one short line. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
+
+The text goes in by paste. Whatever was on the clipboard is put back a moment later, and clipboard managers are told to leave the dictation out.
+
+![History: every dictation with its time, its length and the app it was typed into](docs/history.png)
+
+## Who writes the words down
+
+| | Languages | Download |
+| --- | --- | --- |
+| Mac's Own | Those macOS has | None |
+| Parakeet | 25 European languages | 632 MB |
+| Transcribe 2 Nano | Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese | 448 MB |
+| Transcribe 2 | The same 14 | 2.1 GB |
+
+In Settings, **Models** has a Download button for each, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
+
+With a model chosen, the panel still shows macOS's words while you speak. When you let go, the model writes the text from the whole recording, which takes well under a second for most dictations. If the model does not know the language chosen, or fails, macOS's words are typed.
+
+Transcribe 2 is the large model Nano is the small one of: slower, though still about a second for half a minute of speech on a recent Mac, and it wants about 3 GB of memory.
+
+The files of the two Transcribe models are not published yet. Until they are, each can be chosen only where its folder (`transcribe2-nano`, `transcribe2`) has been put by hand, in the folder that **Show Folder** opens.
+
+## Things you can say
+
+With **Spoken punctuation** on, these are typed as marks. They are English, and work when the language is English.
+
+| Say | Get |
+| --- | --- |
+| new line, new paragraph | a line break, or two |
+| bullet point | a new line that starts with • |
+| full stop, period, comma, question mark | . , ? |
+| exclamation mark, exclamation point | ! |
+| colon, semicolon, ellipsis, dot dot dot | : ; … |
+| open paren, close paren | ( ) |
+| open bracket, close bracket | [ ] |
+| open quote, close quote, end quote, unquote | “ ” |
+| hyphen, dash | - — |
+| slash, forward slash, backslash | / \ |
+| ampersand, at sign, hashtag, hash sign | & @ # |
+| dollar sign, percent sign, asterisk | $ % * |
+| underscore, equals sign, plus sign | _ = + |
+
+- **scratch that** takes back the sentence before it.
+- **literally comma** types the word "comma" and not the mark.
+- "A period of time" and "a dash of salt" stay words.
+
+With **Tidy what was heard** on, "um" and "uh" are left out, and capitals and spaces are put right. This is done by fixed rules. Nothing rewrites your sentences.
+
+## Dictionary and snippets
+
+The **Dictionary** holds names and words to spell your way. Give a word, and the ways it tends to be heard: Kubernetes, also heard as "cooper netties". The words are also given to macOS as hints before it listens.
+
+A **snippet** is a text with a name. Say the name by itself, or "insert" and the name in the middle of a sentence, and the whole text is typed: an address, a sign-off, a link.
+
+![The dictionary: words, and the ways they were heard](docs/dictionary.png)
+
+## Permissions
+
+| | Needed for | Without it |
+| --- | --- | --- |
+| Microphone | Hearing you | Dotspeak cannot work |
+| Accessibility | The held key, and typing the text | The shortcut still works, and the text is copied for you to paste |
+
+macOS also does something of its own when 🌐 is pressed: it changes the input source, shows emoji or starts its own dictation. The setup page shows what it is set to and opens the setting, so the key can be left to Dotspeak.
+
+In a password field the text is copied and not typed.
+
+![Settings](docs/settings.png)
+
+## Privacy
+
+- Speech is written down on this Mac. No sound leaves it, and no sound is kept.
+- The first time a language is used, macOS downloads what it needs for it from Apple.
+- A model is downloaded from Hugging Face when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
+- History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
+- Dotspeak watches for its one key. It does not read what you type.
+- The microphone is open only while Dotspeak is listening, and the panel shows when it is.
+- Once a day Dotspeak asks GitHub which version is newest. That can be switched off. Apart from a model you ask for, it uses the network for nothing else.
+
+## Build
+
+```bash
+Scripts/build.sh release
+```
+
+Needs Xcode's command line tools (Swift 6). The app is put in `build/`.
+
+To check it, run the built app's program with a scratch folder as its home. It then opens no window, asks macOS for nothing and types nowhere:
+
+```bash
+DOTSPEAK_HOME="$(mktemp -d)" build/Dotspeak.app/Contents/MacOS/Dotspeak --self-test core
+```
+
+`--self-test update` checks the updater the same way. `--self-test speech` has the Mac's own voice speak a few sentences into the recogniser, with no sound played and no microphone used; add `--fetch` to let macOS download a language it does not have yet.
+
+`--self-test engines` does the same with the models. It takes their files from a folder and not from the network, so it needs them in `models/`, which is not part of the repository:
+
+```bash
+DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODEL_SOURCE="file://$PWD/models/" build/Dotspeak.app/Contents/MacOS/Dotspeak --self-test engines
+```
+
+`Scripts/convert` holds what turned Transcribe 2 and Transcribe 2 Nano into Core ML files, and how to check the result against the original.
+
+## Models
+
+- Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML files are by FluidInference.
+- Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0. Their Core ML files were made for Dotspeak.
+
+## Licence
+
+MIT.

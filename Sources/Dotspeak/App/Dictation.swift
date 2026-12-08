@@ -1,0 +1,337 @@
+import AppKit
+
+extension Notification.Name {
+    /// Posted when a dictation starts, hears something, or ends.
+    static let dictationChanged = Notification.Name("DotspeakDictationChanged")
+}
+
+/// One dictation from the key going down to the text landing: joins the key, the listening, the rules, the
+/// typing and the history.
+@MainActor
+final class Dictation {
+    static let shared = Dictation()
+
+    enum State: Equatable {
+        case idle
+        /// Listening while the key is held.
+        case listening
+        /// Listening with nothing held.
+        case locked
+        /// The key is up and the last words are being written down.
+        case writing
+    }
+
+    /// A word for the small panel after a dictation, with a line under it.
+    struct Message: Equatable {
+        var title: String
+        var detail: String
+        var good: Bool
+    }
+
+    private(set) var state = State.idle
+    /// What is heard so far.
+    private(set) var heard = ""
+    /// How things stand, when there is something to say: "Fetching English from Apple".
+    private(set) var note = ""
+    private(set) var message: Message?
+    private(set) var began = Date()
+    /// How loud the voice is, as it comes in. The panel draws it.
+    var onLevel: (Float) -> Void = { _ in }
+
+    private var logic = KeyLogic()
+    private let listener = Listener()
+    private var pending: DispatchWorkItem?
+    private var ticker: Timer?
+    private var app = ""
+    /// What is writing this dictation down.
+    private(set) var engine = Engine.mac
+    /// Counts dictations, so an answer that comes late is not taken for the next one's.
+    private var run = 0
+    private var shownSecond = -1
+    /// How many times the microphone was opened in this run. For checks.
+    private(set) var begun = 0
+
+    /// The key must stay down this long before the microphone opens: fn with an arrow key is not a dictation.
+    static var settle: TimeInterval = 0.15
+    /// How long the last words may take to be written down before what is there is used.
+    static var patience: TimeInterval = 6
+    /// A dictation left running with nothing held ends by itself after this long.
+    static var longest: TimeInterval = 600
+    /// How long a word stays on the panel after a dictation.
+    static var linger: TimeInterval = 1.5
+
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    var isListening: Bool { state == .listening || state == .locked }
+    var elapsed: TimeInterval { Date().timeIntervalSince(began) }
+
+    private init() {
+        listener.onHeard = { [weak self] text in
+            MainActor.assumeIsolated {
+                guard let self, self.isListening else { return }
+                self.heard = text
+                self.changed()
+            }
+        }
+        listener.onLevel = { [weak self] level in
+            MainActor.assumeIsolated {
+                guard let self, self.isListening else { return }
+                self.onLevel(level)
+            }
+        }
+        listener.onNote = { [weak self] words in
+            MainActor.assumeIsolated {
+                guard let self, self.state != .idle else { return }
+                self.note = words
+                self.changed()
+            }
+        }
+        listener.onProblem = { [weak self] words in
+            MainActor.assumeIsolated { self?.fail(words) }
+        }
+    }
+
+    /// Joins the keys to the dictation. The checks run with the same wiring.
+    static func wire() {
+        KeyWatcher.shared.onDown = { shared.down(held: true) }
+        KeyWatcher.shared.onUp = { shared.up() }
+        KeyWatcher.shared.onOther = { shared.other() }
+        Hotkeys.onDown = { shared.down(held: false) }
+        Hotkeys.onUp = { shared.up() }
+        Hotkeys.onEscape = { shared.escape() }
+    }
+
+    // MARK: Keys
+
+    /// The dictation key went down. `held` is the fn or modifier key, which waits a moment before it counts.
+    func down(held: Bool) {
+        act(logic.down(at: now), settle: held)
+    }
+
+    func up() {
+        act(logic.up(at: now))
+        // A quick tap never opens the microphone: only its second press does.
+        if case .tapped = logic.state, let pending {
+            pending.cancel()
+            self.pending = nil
+        }
+    }
+    func other() { act(logic.otherKey()) }
+
+    /// Escape: the dictation is called off and nothing is typed.
+    func escape() {
+        let was = isListening
+        act(logic.abandon())
+        if was { say("CANCELLED", "Nothing was typed", good: false) }
+    }
+
+    /// From the menu: starts listening with nothing held, or ends a dictation that is running.
+    func toggle() {
+        if isListening {
+            logic.reset()
+            finish()
+        } else if state == .idle {
+            logic.startLocked()
+            begin()
+        }
+    }
+
+    private func act(_ action: KeyLogic.Action?, settle: Bool = false) {
+        switch action {
+        case .start:
+            startTicking()
+            if settle {
+                let work = DispatchWorkItem { [weak self] in self?.begin() }
+                pending = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.settle, execute: work)
+            } else {
+                begin()
+            }
+        case .lock:
+            pending?.cancel()
+            if state == .idle {
+                begin()
+            } else if state == .listening {
+                state = .locked
+                changed()
+            }
+        case .finish:
+            finish()
+        case .cancel:
+            cancel()
+        case nil:
+            break
+        }
+    }
+
+    private func startTicking() {
+        guard ticker == nil else { return }
+        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        ticker = timer
+    }
+
+    private func stopTicking() {
+        ticker?.invalidate()
+        ticker = nil
+    }
+
+    private func tick() {
+        act(logic.tick(at: now))
+        guard isListening else {
+            if !logic.isListening { stopTicking() }
+            return
+        }
+        if elapsed >= Self.longest {
+            logic.reset()
+            finish()
+        } else if Int(elapsed) != shownSecond {
+            shownSecond = Int(elapsed)
+            changed()
+        }
+    }
+
+    // MARK: A dictation
+
+    private func begin() {
+        pending = nil
+        guard state == .idle else { return }
+        switch MicPermission.state {
+        case .granted:
+            break
+        case .unknown:
+            // The first time: macOS puts its question, and the next press dictates.
+            logic.reset()
+            stopTicking()
+            MicPermission.request { [weak self] granted in
+                MainActor.assumeIsolated {
+                    NotificationCenter.default.post(name: .trustChanged, object: nil)
+                    if granted { self?.say("READY", "Hold the key and speak", good: true) } else { self?.say("NO MICROPHONE", "macOS has not allowed it", good: false) }
+                }
+            }
+            return
+        case .denied:
+            logic.reset()
+            stopTicking()
+            say("NO MICROPHONE", "Allow it in System Settings", good: false)
+            MainWindow.shared.show(.welcome)
+            return
+        }
+        run += 1
+        begun += 1
+        heard = ""
+        note = ""
+        message = nil
+        shownSecond = -1
+        app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        began = Date()
+        state = logic.isLocked ? .locked : .listening
+        Hotkeys.holdEscape(true)
+        startTicking()
+        let preferences = Preferences.shared
+        engine = Scribes.current(language: preferences.language)
+        listener.begin(language: preferences.language, microphone: preferences.microphone, terms: preferences.terms.map(\.write), engine: engine, tidy: preferences.cleansUp)
+        changed()
+    }
+
+    private func finish() {
+        if let pending {
+            // The key came up before the microphone opened.
+            pending.cancel()
+            self.pending = nil
+            stopTicking()
+            return
+        }
+        guard isListening else { return }
+        state = .writing
+        stopTicking()
+        Hotkeys.holdEscape(false)
+        let seconds = elapsed
+        let mine = run
+        var done = false
+        let write: (String) -> Void = { [weak self] said in
+            guard let self, !done, mine == self.run, self.state == .writing else { return }
+            done = true
+            self.write(said, seconds: seconds)
+        }
+        listener.end { said in MainActor.assumeIsolated { write(said) } }
+        // Speech recognition that does not answer does not take the words down with it. A model is given
+        // longer for a long dictation, and longer still when it has yet to be loaded.
+        var patience = Self.patience
+        if engine != .mac { patience += seconds * 0.3 + (Scribes.shared.isReady(engine) ? 0 : 30) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience) { [weak self] in
+            guard let self, !done, mine == self.run else { return }
+            self.listener.cancel()
+            write(self.heard)
+        }
+        changed()
+    }
+
+    private func write(_ said: String, seconds: Double) {
+        let text = Rules.apply(said, Preferences.shared.rules)
+        state = .idle
+        heard = ""
+        note = ""
+        guard !text.isEmpty else {
+            say("NOTHING HEARD", "Hold the key while you speak", good: false)
+            return
+        }
+        let outcome = Typist.type(text)
+        History.shared.add(Entry(date: Date(), text: text, heard: said, app: app, seconds: seconds, words: Rules.wordCount(text), copied: outcome == .copied))
+        // Whoever has dictated needs no welcome any more.
+        if !Preferences.shared.welcomed { Preferences.shared.welcomed = true }
+        if outcome == .typed {
+            say("TYPED", Self.firstLine(text), good: true)
+        } else {
+            say("COPIED", Typist.secureInput ? "A password field is open. Paste with ⌘V" : "Paste it with ⌘V", good: true)
+        }
+    }
+
+    private func cancel() {
+        pending?.cancel()
+        pending = nil
+        stopTicking()
+        guard isListening else { return }
+        run += 1
+        listener.cancel()
+        Hotkeys.holdEscape(false)
+        state = .idle
+        heard = ""
+        note = ""
+        changed()
+    }
+
+    private func fail(_ words: String) {
+        guard state != .idle else { return }
+        run += 1
+        logic.reset()
+        stopTicking()
+        Hotkeys.holdEscape(false)
+        state = .idle
+        heard = ""
+        note = ""
+        say("STOPPED", words, good: false)
+    }
+
+    /// Shows a word on the panel for a moment.
+    private func say(_ title: String, _ detail: String, good: Bool) {
+        let next = Message(title: title, detail: detail, good: good)
+        message = next
+        changed()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.linger) { [weak self] in
+            guard let self, self.message == next, self.state == .idle else { return }
+            self.message = nil
+            self.changed()
+        }
+    }
+
+    private func changed() {
+        NotificationCenter.default.post(name: .dictationChanged, object: nil)
+    }
+
+    /// The start of a text, on one line, for the panel.
+    static func firstLine(_ text: String) -> String {
+        text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+    }
+}

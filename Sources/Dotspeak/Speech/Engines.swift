@@ -1,0 +1,414 @@
+import AppKit
+import CoreML
+import CryptoKit
+
+/// What writes the words down.
+enum Engine: String, CaseIterable {
+    /// macOS's own speech recognition: nothing to fetch.
+    case mac
+    /// NVIDIA's Parakeet TDT 0.6B v3.
+    case parakeet
+    /// Cohere's Transcribe 2 Nano.
+    case nano
+    /// Cohere's Transcribe 2, the large one.
+    case transcribe
+
+    var title: String {
+        switch self {
+        case .mac: return "Mac's Own"
+        case .parakeet: return "Parakeet"
+        case .nano: return "Transcribe 2 Nano"
+        case .transcribe: return "Transcribe 2"
+        }
+    }
+
+    /// The folder its files are kept in.
+    var folderName: String {
+        switch self {
+        case .mac: return ""
+        case .parakeet: return "parakeet-v3"
+        case .nano: return "transcribe2-nano"
+        case .transcribe: return "transcribe2"
+        }
+    }
+
+    /// The languages it writes down, as two letters. Nil is whatever the Mac offers.
+    var languages: Set<String>? {
+        switch self {
+        case .mac: return nil
+        case .parakeet: return ["bg", "hr", "cs", "da", "nl", "en", "et", "fi", "fr", "de", "el", "hu", "it", "lv", "lt", "mt", "pl", "pt", "ro", "sk", "sl", "es", "sv", "ru", "uk"]
+        case .nano, .transcribe: return ["en", "fr", "de", "it", "es", "pt", "el", "nl", "pl", "zh", "ja", "ko", "vi", "ar"]
+        }
+    }
+
+    var files: [ModelFile] {
+        switch self {
+        case .mac: return []
+        case .parakeet: return Self.parakeetFiles
+        case .nano: return Self.nanoFiles
+        case .transcribe: return Self.transcribeFiles
+        }
+    }
+
+    /// Where its files are fetched from. Nil when there is nowhere yet.
+    var source: URL? {
+        if let override = App.environment["DOTSPEAK_MODEL_SOURCE"] { return URL(string: override + folderName + "/") }
+        switch self {
+        case .mac: return nil
+        case .parakeet: return URL(string: Self.parakeetSource)
+        case .nano: return Self.nanoSource.flatMap { URL(string: $0) }
+        case .transcribe: return Self.transcribeSource.flatMap { URL(string: $0) }
+        }
+    }
+
+    var bytes: Int64 { files.reduce(0) { $0 + $1.size } }
+
+    /// "632 MB"
+    var size: String { Words.megabytes(bytes) }
+
+    func writes(_ language: String?) -> Bool {
+        guard let languages else { return true }
+        let code = Locale(identifier: language ?? Locale.current.identifier).language.languageCode?.identifier ?? "en"
+        return languages.contains(code)
+    }
+}
+
+extension App {
+    /// Whose work the models are: their licences ask that it be said.
+    static let credits = """
+        Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML conversion is by FluidInference.
+        Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0.
+        """
+
+    @MainActor
+    static func about() {
+        NSApp.activate(ignoringOtherApps: true)
+        let words = NSAttributedString(string: credits, attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
+        ])
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: words])
+    }
+}
+
+struct ModelFile {
+    var path: String
+    var size: Int64
+    var sha256: String
+
+    init(_ path: String, _ size: Int64, _ sha256: String) {
+        self.path = path
+        self.size = size
+        self.sha256 = sha256
+    }
+}
+
+extension Words {
+    static func megabytes(_ bytes: Int64) -> String {
+        bytes >= 1_000_000_000 ? String(format: "%.1f GB", Double(bytes) / 1e9) : "\(Int((Double(bytes) / 1e6).rounded())) MB"
+    }
+}
+
+/// The models' files on this Mac: whether they are here, fetching them, and taking them away.
+@MainActor
+final class Models: NSObject {
+    static let shared = Models()
+    /// Posted when a model arrives, leaves, or its download moves on.
+    static let changed = Notification.Name("DotspeakModelsChanged")
+
+    /// Debug: DOTSPEAK_MODELS=<folder> is where the models are looked for and kept.
+    nonisolated static let root: URL = App.environment["DOTSPEAK_MODELS"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        ?? App.home.appendingPathComponent("Models", isDirectory: true)
+
+    nonisolated static func folder(_ engine: Engine) -> URL { root.appendingPathComponent(engine.folderName, isDirectory: true) }
+
+    /// How far each download has come, from 0 to 1.
+    private(set) var progress: [Engine: Double] = [:]
+    /// Why the last download of a model stopped, in a few words.
+    private(set) var problems: [Engine: String] = [:]
+    private var tasks: [Engine: Task<Void, Never>] = [:]
+    private var here: [Engine: Bool] = [:]
+
+    /// Every file is there and as long as it should be. What is in them was checked when they arrived.
+    /// Looks again for the models that were not here: their files may have been put in the folder by hand.
+    func lookAgain() {
+        here = here.filter { $0.value }
+    }
+
+    /// Opens the folder the models are kept in, making it first.
+    func showFolder() {
+        guard App.scratchHome == nil else { return }
+        try? FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(Self.root)
+    }
+
+    func has(_ engine: Engine) -> Bool {
+        if engine == .mac { return true }
+        if let known = here[engine] { return known }
+        let folder = Self.folder(engine)
+        let files = engine.files
+        let whole = !files.isEmpty && files.allSatisfy { file in
+            let size = (try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(file.path).path)[.size] as? NSNumber)?.int64Value
+            return size == file.size
+        }
+        here[engine] = whole
+        return whole
+    }
+
+    func isFetching(_ engine: Engine) -> Bool { tasks[engine] != nil }
+
+    /// Whether there is somewhere to fetch a model from. In a test run the network is never used.
+    func canFetch(_ engine: Engine) -> Bool {
+        guard let source = engine.source, !engine.files.isEmpty else { return false }
+        return App.scratchHome == nil || source.isFileURL
+    }
+
+    private func told() { NotificationCenter.default.post(name: Self.changed, object: nil) }
+
+    func fetch(_ engine: Engine, then done: @escaping (Bool) -> Void = { _ in }) {
+        guard tasks[engine] == nil, !has(engine), canFetch(engine), let source = engine.source else {
+            done(has(engine))
+            return
+        }
+        problems[engine] = nil
+        progress[engine] = 0
+        told()
+        let files = engine.files
+        let total = max(engine.bytes, 1)
+        let folder = Self.folder(engine)
+        tasks[engine] = Task { [weak self] in
+            var problem: String?
+            do {
+                var before: Int64 = 0
+                for file in files {
+                    try Task.checkCancellation()
+                    let to = folder.appendingPathComponent(file.path)
+                    try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    // A file that is already here and right is not fetched twice: a download can be picked up again.
+                    let already = await Task.detached { Self.matches(to, file) }.value
+                    if !already {
+                        let start = before
+                        let fetched = try await Fetch.file(source.appendingPathComponent(file.path)) { got in
+                            Task { @MainActor in
+                                guard let self, self.tasks[engine] != nil else { return }
+                                let now = Double(start + got) / Double(total)
+                                if now - (self.progress[engine] ?? 0) >= 0.005 {
+                                    self.progress[engine] = min(now, 1)
+                                    self.told()
+                                }
+                            }
+                        }
+                        let right = await Task.detached { Self.matches(fetched, file) }.value
+                        guard right else {
+                            try? FileManager.default.removeItem(at: fetched)
+                            throw FetchProblem.wrong
+                        }
+                        try? FileManager.default.removeItem(at: to)
+                        try FileManager.default.moveItem(at: fetched, to: to)
+                    }
+                    before += file.size
+                    self?.progress[engine] = Double(before) / Double(total)
+                    self?.told()
+                }
+            } catch is CancellationError {
+                problem = ""
+            } catch FetchProblem.wrong {
+                problem = "A file did not arrive whole"
+            } catch {
+                problem = (error as? URLError)?.code == .cancelled ? "" : "The download stopped"
+            }
+            guard let self else { return }
+            self.tasks[engine] = nil
+            self.progress[engine] = nil
+            self.here[engine] = nil
+            if let problem, !problem.isEmpty { self.problems[engine] = problem }
+            self.told()
+            done(problem == nil && self.has(engine))
+        }
+    }
+
+    func stop(_ engine: Engine) {
+        tasks[engine]?.cancel()
+    }
+
+    /// Takes a model's files off this Mac.
+    func remove(_ engine: Engine) {
+        guard engine != .mac else { return }
+        stop(engine)
+        Scribes.shared.forget(engine)
+        // To the Trash, so that a model put here by hand can be had back. A test run's copy is just deleted.
+        let folder = Self.folder(engine)
+        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)) == nil {
+            try? FileManager.default.removeItem(at: folder)
+        }
+        here[engine] = nil
+        problems[engine] = nil
+        told()
+    }
+
+    nonisolated static func matches(_ url: URL, _ file: ModelFile) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        var hash = SHA256()
+        var size: Int64 = 0
+        while let piece = try? handle.read(upToCount: 1 << 20), !piece.isEmpty {
+            hash.update(data: piece)
+            size += Int64(piece.count)
+        }
+        return size == file.size && hash.finalize().map { String(format: "%02x", $0) }.joined() == file.sha256
+    }
+}
+
+enum FetchProblem: Error { case wrong, answer(Int) }
+
+/// One file from the network into a temporary file, saying how much has come.
+final class Fetch: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let progress: @Sendable (Int64) -> Void
+    private var done: CheckedContinuation<URL, Error>?
+    private var kept: URL?
+
+    private init(progress: @escaping @Sendable (Int64) -> Void) { self.progress = progress }
+
+    static func file(_ url: URL, progress: @escaping @Sendable (Int64) -> Void) async throws -> URL {
+        let fetch = Fetch(progress: progress)
+        let session = URLSession(configuration: .ephemeral, delegate: fetch, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.downloadTask(with: url)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                fetch.done = continuation
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        progress(totalBytesWritten)
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        // The file is gone when this returns, so it is moved somewhere of its own first.
+        let to = FileManager.default.temporaryDirectory.appendingPathComponent("dotspeak-" + UUID().uuidString)
+        if (try? FileManager.default.moveItem(at: location, to: to)) != nil { kept = to }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let continuation = done
+        done = nil
+        if let error {
+            continuation?.resume(throwing: error)
+        } else if let answer = task.response as? HTTPURLResponse, !(200..<300).contains(answer.statusCode) {
+            if let kept { try? FileManager.default.removeItem(at: kept) }
+            continuation?.resume(throwing: FetchProblem.answer(answer.statusCode))
+        } else if let kept {
+            continuation?.resume(returning: kept)
+        } else {
+            continuation?.resume(throwing: FetchProblem.wrong)
+        }
+    }
+}
+
+/// The model that is loaded, and the writing-down it does. Loading and writing wait their turn on one queue,
+/// so a dictation that ends while its model is still loading is written down the moment it is ready.
+final class Scribes: @unchecked Sendable {
+    static let shared = Scribes()
+
+    private let work = DispatchQueue(label: "com.ysr.dotspeak.scribes", qos: .userInitiated)
+    private let slow = DispatchQueue(label: "com.ysr.dotspeak.scribes.slow", qos: .utility)
+    private var engine: Engine?
+    private var scribe: Scribe?
+    private let lock = NSLock()
+    private var ready: Engine?
+
+    /// The engine that writes the next dictation: the chosen one when its files are here and it knows the
+    /// language, and the Mac's own otherwise.
+    @MainActor
+    static func current(language: String?) -> Engine {
+        let chosen = Preferences.shared.engine
+        return chosen != .mac && Models.shared.has(chosen) && chosen.writes(language) ? chosen : .mac
+    }
+
+    /// Whether a model is in memory and can write at once.
+    func isReady(_ engine: Engine) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return ready == engine
+    }
+
+    private func make(_ engine: Engine, fast: Bool) throws -> Scribe? {
+        let folder = Models.folder(engine)
+        switch engine {
+        case .mac: return nil
+        case .parakeet: return try Parakeet(folder: folder, units: fast ? .cpuAndNeuralEngine : .cpuOnly)
+        case .nano, .transcribe: return try Nano(folder: folder, units: fast ? Nano.fastest : .cpuOnly)
+        }
+    }
+
+    /// Parakeet takes several seconds to be made ready for the chip it is quickest on, every time, so it
+    /// starts on the processor. Cohere's models are ready for the graphics processor in a moment, and a
+    /// second copy for the processor would only cost time and room.
+    private func startsSlow(_ engine: Engine) -> Bool { engine == .parakeet }
+
+    private func load(_ wanted: Engine) {
+        guard engine != wanted else { return }
+        scribe = nil
+        engine = nil
+        guard startsSlow(wanted) else {
+            guard let only = (try? make(wanted, fast: true)) ?? (try? make(wanted, fast: false)) else { return }
+            // Once through, so that the first dictation does not pay for it.
+            _ = try? only.write([Float](repeating: 0, count: 16000), language: "en-US", tidy: false)
+            scribe = only
+            engine = wanted
+            lock.lock()
+            ready = wanted
+            lock.unlock()
+            return
+        }
+        // On the processor first, which takes about a second: the model can be used at once. Getting it ready
+        // for the chip made for this work takes several seconds more, and it takes over when it is.
+        guard let first = try? make(wanted, fast: false) else { return }
+        scribe = first
+        engine = wanted
+        lock.lock()
+        ready = wanted
+        lock.unlock()
+        slow.async { [self] in
+            guard let better = try? make(wanted, fast: true) else { return }
+            // Once through, so that the first dictation does not pay for it.
+            _ = try? better.write([Float](repeating: 0, count: 16000), language: "en-US", tidy: false)
+            work.async { [self] in
+                if engine == wanted { scribe = better }
+            }
+        }
+    }
+
+    /// Loads a model ahead of the first dictation.
+    func prepare(_ engine: Engine) {
+        guard engine != .mac else { return }
+        work.async { [self] in load(engine) }
+    }
+
+    func forget(_ engine: Engine? = nil) {
+        work.async { [self] in
+            guard engine == nil || self.engine == engine else { return }
+            scribe = nil
+            self.engine = nil
+            lock.lock()
+            ready = nil
+            lock.unlock()
+        }
+    }
+
+    /// Writes down a piece of sound at 16 kHz. Nil when the model could not.
+    func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, done: @escaping @Sendable (String?) -> Void) {
+        work.async { [self] in
+            load(engine)
+            guard self.engine == engine, let scribe else {
+                done(nil)
+                return
+            }
+            done(try? scribe.write(samples, language: language, tidy: tidy))
+        }
+    }
+}

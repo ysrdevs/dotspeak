@@ -1,0 +1,338 @@
+import AppKit
+
+extension Notification.Name {
+    /// Posted when the user's own words or saved texts change.
+    static let entriesChanged = Notification.Name("DotspeakEntriesChanged")
+}
+
+/// A view that knows when the pointer is on it.
+class HoverView: FlippedView {
+    private(set) var hovering = false { didSet { if hovering != oldValue { hoverChanged() } } }
+    private var tracking: NSTrackingArea?
+
+    func hoverChanged() {}
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let tracking { removeTrackingArea(tracking) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        tracking = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+}
+
+/// One place to go in the side bar.
+final class NavRow: HoverView {
+    let pane: RootView.Pane
+    let title: String
+    private let symbol: String
+    private let glyph = CALayer.plain()
+    private let name: NSTextField
+    let count = Make.label(size: 11.5, color: Look.tertiary)
+    var onClick: () -> Void = {}
+    var selected = false { didSet { if selected != oldValue { redraw() } } }
+
+    static let height: CGFloat = 32
+
+    init(_ pane: RootView.Pane, title: String, symbol: String) {
+        self.pane = pane
+        self.title = title
+        self.symbol = symbol
+        name = Make.label(title, size: 13, weight: .medium, color: Look.label)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = 8
+        glyph.contentsGravity = .center
+        layer?.addSublayer(glyph)
+        count.alignment = .right
+        addSubview(name)
+        addSubview(count)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        redraw()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) { onClick() }
+    override func hoverChanged() { redraw() }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
+
+    override func layout() {
+        super.layout()
+        withoutAnimation { glyph.frame = CGRect(x: 8, y: 0, width: 22, height: bounds.height) }
+        name.frame = CGRect(x: 36, y: 7, width: bounds.width - 36 - 52, height: 17)
+        count.frame = CGRect(x: bounds.width - 54, y: 8, width: 44, height: 15)
+        redraw()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        redraw()
+    }
+
+    func redraw() {
+        withoutAnimation {
+            layer?.backgroundColor = selected ? Look.button.cg() : (hovering ? Look.button.cg(0.5) : nil)
+            glyph.contentsScale = dotScale
+            glyph.contents = NSImage.symbol(symbol, pointSize: 12, weight: .medium, color: (selected ? Look.accent : Look.secondary).ns(), scale: dotScale)
+        }
+    }
+}
+
+/// The side of the window: where to go, and how to dictate.
+@MainActor
+final class Sidebar: FlippedView {
+    static let width: CGFloat = 224
+    static let top: CGFloat = 52
+
+    let rows: [NavRow] = [
+        NavRow(.history, title: "History", symbol: "clock"),
+        NavRow(.dictionary, title: "Dictionary", symbol: "character.book.closed"),
+        NavRow(.snippets, title: "Snippets", symbol: "text.quote"),
+        NavRow(.settings, title: "Settings", symbol: "gearshape"),
+    ]
+    let key = DotDisplayView(columns: 91, align: .left)
+    let hint = Make.label(size: 11.5, color: Look.secondary)
+    let setup = QuietButton("Finish Setup")
+    var onChoose: (RootView.Pane) -> Void = { _ in }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = Look.well.cg()
+        hint.maximumNumberOfLines = 2
+        hint.lineBreakMode = .byWordWrapping
+        hint.cell?.wraps = true
+        key.display.unlit = nil
+        for row in rows {
+            row.onClick = { [weak self] in self?.onChoose(row.pane) }
+            addSubview(row)
+        }
+        setup.action = { [weak self] in self?.onChoose(.welcome) }
+        for view in [key, hint, setup] as [NSView] { addSubview(view) }
+        for name in [History.changed, .entriesChanged, .shortcutsChanged, .trustChanged, .lookChanged] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// A shortcut as a dot display writes it: the modifier keys as words the dot letters have.
+    static func dotWords(_ shortcut: Shortcut) -> String {
+        var parts: [String] = []
+        if shortcut.modifiers.contains(.control) { parts.append("CTRL") }
+        if shortcut.modifiers.contains(.option) { parts.append("OPT") }
+        if shortcut.modifiers.contains(.shift) { parts.append("SHIFT") }
+        if shortcut.modifiers.contains(.command) { parts.append("CMD") }
+        let key = Shortcut.keyName(shortcut.keyCode)
+        parts.append(DotFont.rows(key.first ?? " ") == DotFont.rows(" ") && key != "Space" ? "KEY" : key.uppercased())
+        return parts.joined(separator: " ")
+    }
+
+    /// How to dictate as things stand: the key in dots, and a line under it.
+    static func howTo() -> (dots: String, line: String) {
+        let key = Preferences.shared.holdKey
+        if key != .none, Trust.granted { return ("HOLD \(key.dots)", "and speak. Tap it twice to go on with nothing held.") }
+        if let shortcut = Hotkeys.shortcut { return (dotWords(shortcut), "Hold it and speak. Tap it twice to go on with nothing held.") }
+        return ("NO KEY SET", "Choose a key in Settings.")
+    }
+
+    var selected: RootView.Pane? {
+        didSet { rows.forEach { $0.selected = $0.pane == selected } }
+    }
+
+    func refresh() {
+        let preferences = Preferences.shared
+        for row in rows {
+            let number: Int
+            switch row.pane {
+            case .history: number = History.shared.entries.count
+            case .dictionary: number = preferences.terms.count
+            case .snippets: number = preferences.snippets.count
+            default: number = 0
+            }
+            row.count.stringValue = number > 0 ? "\(number)" : ""
+            row.redraw()
+        }
+        let how = Self.howTo()
+        key.set(how.dots, lit: Look.accent)
+        hint.stringValue = how.line
+        setup.isHidden = !Setup.missing
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        for (index, row) in rows.enumerated() {
+            row.frame = CGRect(x: 10, y: Self.top + CGFloat(index) * (NavRow.height + 2), width: bounds.width - 20, height: NavRow.height)
+        }
+        var y = bounds.height - 18
+        if !setup.isHidden {
+            y -= QuietButton.height
+            setup.frame = CGRect(x: 18, y: y, width: setup.fitting, height: QuietButton.height)
+            y -= 14
+        }
+        y -= 32
+        hint.frame = CGRect(x: 20, y: y, width: bounds.width - 40, height: 32)
+        y -= 8 + key.display.size.height
+        key.frame = CGRect(origin: CGPoint(x: 20, y: y), size: key.display.size)
+    }
+}
+
+/// The window's whole content: the side bar on the left, one page on the right.
+@MainActor
+final class RootView: FlippedView {
+    enum Pane: Equatable {
+        case history, dictionary, snippets, settings, welcome
+    }
+
+    let sidebar = Sidebar()
+    let history = HistoryPane()
+    let dictionary = EntryPane(.terms)
+    let snippets = EntryPane(.snippets)
+    let settings = SettingsPane()
+    let welcome = WelcomePane()
+    private let edge = CALayer.plain()
+    private(set) var pane: Pane = .history
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = Look.card.cg()
+        for view in [sidebar, history, dictionary, snippets, settings, welcome] as [NSView] { addSubview(view) }
+        edge.backgroundColor = RGB.white.cg(0.06)
+        layer?.addSublayer(edge)
+        sidebar.onChoose = { [weak self] in self?.show($0) }
+        welcome.onDone = { [weak self] in
+            Preferences.shared.welcomed = true
+            self?.show(.history)
+        }
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    // The window opens with nothing chosen for typing.
+    override var acceptsFirstResponder: Bool { true }
+
+    func show(_ pane: Pane) {
+        if pane != self.pane { window?.makeFirstResponder(self) }
+        self.pane = pane
+        refresh()
+    }
+
+    func refresh() {
+        sidebar.selected = pane == .welcome ? nil : pane
+        history.isHidden = pane != .history
+        dictionary.isHidden = pane != .dictionary
+        snippets.isHidden = pane != .snippets
+        settings.isHidden = pane != .settings
+        welcome.isHidden = pane != .welcome
+        sidebar.refresh()
+        if !history.isHidden { history.refresh() }
+        if !dictionary.isHidden { dictionary.refresh() }
+        if !snippets.isHidden { snippets.refresh() }
+        if !settings.isHidden { settings.refresh() }
+        if !welcome.isHidden { welcome.refresh() }
+    }
+
+    override func layout() {
+        super.layout()
+        sidebar.frame = CGRect(x: 0, y: 0, width: Sidebar.width, height: bounds.height)
+        let rest = CGRect(x: Sidebar.width, y: 0, width: bounds.width - Sidebar.width, height: bounds.height)
+        for view in [history, dictionary, snippets, settings, welcome] as [NSView] { view.frame = rest }
+        withoutAnimation {
+            edge.frame = CGRect(x: Sidebar.width - 1, y: 0, width: 1, height: bounds.height)
+            edge.zPosition = 10
+        }
+    }
+}
+
+/// A window that stays where it is put, even far off screen, for runs that must never show on the display.
+final class StudioWindow: NSWindow {
+    var pinned = false
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        pinned ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+    }
+}
+
+/// The app's one window: made when first asked for, shown and closed after that.
+@MainActor
+final class MainWindow: NSObject, NSWindowDelegate {
+    static let shared = MainWindow()
+
+    let window: StudioWindow
+    let root = RootView()
+
+    /// In a scratch home the window stays far off screen: pictures come from the views themselves.
+    static let offScreen = App.scratchHome != nil
+
+    /// Debug: DOTSPEAK_SIZE=900x620 sets the window's size for a picture.
+    static let size: CGSize = {
+        let parts = (App.environment["DOTSPEAK_SIZE"] ?? "").split(separator: "x").compactMap { Double($0) }
+        return parts.count == 2 ? CGSize(width: parts[0], height: parts[1]) : CGSize(width: 940, height: 640)
+    }()
+
+    /// The smallest the window goes: every page still fits its controls.
+    static let smallest = CGSize(width: 760, height: 520)
+
+    override init() {
+        window = StudioWindow(contentRect: CGRect(origin: .zero, size: Self.size), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: true)
+        super.init()
+        window.title = App.name
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = Look.card.ns()
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.minSize = Self.smallest
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        window.contentView = root
+        window.initialFirstResponder = root
+        window.delegate = self
+        if Self.offScreen {
+            window.pinned = true
+            window.setFrameOrigin(CGPoint(x: -30000, y: -30000))
+        } else {
+            window.center()
+            window.setFrameAutosaveName("DotspeakMain")
+        }
+    }
+
+    var isOpen: Bool { window.isVisible }
+
+    func show(_ pane: RootView.Pane? = nil) {
+        if let pane { root.show(pane) } else { root.refresh() }
+        if !window.isVisible { window.makeFirstResponder(root) }
+        if Self.offScreen {
+            window.orderFrontRegardless()
+            return
+        }
+        // The app is in the Dock for as long as its window is open, and only in the menu bar after that.
+        NSApp.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func close() {
+        window.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !Self.offScreen else { return }
+        NSApp.setActivationPolicy(.accessory)
+    }
+}

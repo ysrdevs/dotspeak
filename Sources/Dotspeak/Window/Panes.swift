@@ -126,7 +126,7 @@ final class FieldBox: FlippedView, NSTextFieldDelegate {
 /// One dictation in the history: what was typed, and a line of facts about it.
 @MainActor
 final class HistoryRow: HoverView {
-    static let height: CGFloat = 64
+    nonisolated static let height: CGFloat = 64
 
     let text = Make.label(size: 13, color: Look.label)
     let facts = Make.label(size: 11.5, color: Look.tertiary)
@@ -160,9 +160,10 @@ final class HistoryRow: HoverView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The small line under a dictation: when, where, how much and how long.
-    static func facts(for entry: Entry, now: Date = Date()) -> String {
-        var parts = [Words.when(entry.date, now: now)]
+    /// The small line under a dictation: at what time, where, how much and how long. Its day is the heading
+    /// it is listed under.
+    static func facts(for entry: Entry) -> String {
+        var parts = [Words.time(entry.date)]
         if !entry.app.isEmpty { parts.append(entry.app) }
         parts.append(Words.count(entry.words, "word", "words"))
         parts.append(Words.length(entry.seconds))
@@ -170,12 +171,12 @@ final class HistoryRow: HoverView {
         return parts.joined(separator: " · ")
     }
 
-    func set(_ entry: Entry, now: Date) {
+    func set(_ entry: Entry) {
         guard entry != self.entry else { return }
         self.entry = entry
         needsLayout = true
         text.stringValue = entry.text.replacingOccurrences(of: "\n\n", with: " ¶ ").replacingOccurrences(of: "\n", with: " ↵ ")
-        facts.stringValue = Self.facts(for: entry, now: now)
+        facts.stringValue = Self.facts(for: entry)
         setAccessibilityLabel("\(entry.text). \(facts.stringValue)")
     }
 
@@ -205,12 +206,116 @@ final class HistoryRow: HoverView {
     }
 }
 
-/// Everything that was dictated and kept, newest first.
+/// The top of the home page: which key to hold, which microphone hears it, and how much was dictated.
+@MainActor
+final class HomeCard: CardView {
+    static let height: CGFloat = 76
+
+    let key = DotDisplayView(columns: 91, align: .left)
+    let hint = Make.label(size: 11.5, color: Look.tertiary)
+    let mic = Make.label(size: 13, weight: .medium, color: Look.text)
+    private let micCaption = Make.label("Microphone", size: 11.5, color: Look.tertiary)
+    let words = Make.label(size: 13, weight: .medium, color: Look.text)
+    let speed = Make.label(size: 11.5, color: Look.tertiary)
+    private let rules = [CALayer.plain(), CALayer.plain()]
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        key.showsGrid = false
+        for label in [hint, mic, micCaption, words, speed] { label.lineBreakMode = .byTruncatingTail }
+        for view in [key, hint, mic, micCaption, words, speed] as [NSView] { addSubview(view) }
+        for rule in rules {
+            rule.backgroundColor = RGB.white.cg(0.07)
+            layer?.addSublayer(rule)
+        }
+        // It says how things stand even while another page is in front.
+        for name in [History.changed, .shortcutsChanged, .trustChanged, .lookChanged] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// How much was dictated, and how fast: "95 words", "71 a minute".
+    static func stats(words: Int, speed: Int?) -> (words: String, speed: String) {
+        (Words.count(words, "word", "words"), speed.map { "\($0) a minute" } ?? "Dictated")
+    }
+
+    func refresh() {
+        let how = Sidebar.howTo()
+        key.set(how.dots, lit: Look.accent)
+        hint.stringValue = how.short
+        mic.stringValue = Mics.title(for: Preferences.shared.microphone)
+        let stats = Self.stats(words: History.shared.words, speed: History.shared.speed)
+        words.stringValue = stats.words
+        speed.stringValue = stats.speed
+        setAccessibilityLabel("\(how.dots.capitalized) \(how.short). Microphone: \(mic.stringValue). \(stats.words), \(stats.speed).")
+    }
+
+    override func layout() {
+        super.layout()
+        // The key has the room its longest name needs, and the other two share the rest.
+        let first = min(max(key.display.size.width + 40, 230), bounds.width / 2)
+        let rest = ((bounds.width - first) / 2).rounded()
+        key.frame = CGRect(origin: CGPoint(x: 20, y: 21), size: key.display.size)
+        hint.frame = CGRect(x: 20, y: 42, width: first - 32, height: 15)
+        for (index, pair) in [(mic, micCaption), (words, speed)].enumerated() {
+            let x = first + CGFloat(index) * rest
+            pair.0.frame = CGRect(x: x + 20, y: 18, width: rest - 32, height: 17)
+            pair.1.frame = CGRect(x: x + 20, y: 42, width: rest - 32, height: 15)
+            withoutAnimation { rules[index].frame = CGRect(x: x, y: 16, width: 1, height: bounds.height - 32) }
+        }
+    }
+}
+
+/// The home page: how things stand, and everything that was dictated and kept, newest first, a day at a time.
 @MainActor
 final class HistoryPane: FlippedView {
-    private let title = Make.label("History", size: 20, weight: .semibold, color: Look.text)
+    let card = HomeCard()
+    private let title = Make.label("Dictations", size: 15, weight: .semibold, color: Look.text)
     let facts = Make.label(size: 12.5, color: Look.secondary)
     let clear = QuietButton("Clear")
+    /// Where each dictation and each day's heading goes in the list.
+    private(set) var plan = Plan()
+    /// The headings that can be seen, by which day they are.
+    private(set) var heads: [Int: NSTextField] = [:]
+
+    /// The list laid out: a heading for each day, and its dictations under it.
+    struct Plan: Equatable {
+        var rows: [CGFloat] = []
+        var days: [Day] = []
+        var height: CGFloat = 0
+
+        struct Day: Equatable {
+            var y: CGFloat
+            var title: String
+        }
+
+        static let heading: CGFloat = 34
+
+        init() {}
+
+        init(_ entries: [Entry], now: Date) {
+            let calendar = Calendar.current
+            var last: Date?
+            for entry in entries {
+                let day = calendar.startOfDay(for: entry.date)
+                if day != last {
+                    days.append(Day(y: height, title: Words.day(entry.date, now: now)))
+                    height += Self.heading
+                    last = day
+                }
+                rows.append(height)
+                height += HistoryRow.height
+            }
+        }
+    }
+
+    /// The top of the list, under the card and the heading.
+    static let top: CGFloat = 20 + HomeCard.height + 56
     private let scroll = NSScrollView()
     private let list = FlippedView()
     private let glyph = GlyphView(Dots.wave)
@@ -237,7 +342,7 @@ final class HistoryPane: FlippedView {
         scroll.contentView.postsBoundsChangedNotifications = true
         none.alignment = .center
         how.alignment = .center
-        for view in [title, facts, clear, scroll, glyph, none, how] as [NSView] { addSubview(view) }
+        for view in [card, title, facts, clear, scroll, glyph, none, how] as [NSView] { addSubview(view) }
         clear.action = { [weak self] in self?.confirmClear() }
         NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.place() }
@@ -258,8 +363,12 @@ final class HistoryPane: FlippedView {
         if Preferences.shared.historyLimit == 0 {
             facts.stringValue = "Nothing is kept. Settings can change that."
         } else {
-            facts.stringValue = empty ? "What you dictate is kept here, on this Mac." : "\(Words.count(count, "dictation", "dictations")) · \(Words.count(history.words, "word", "words"))"
+            facts.stringValue = empty ? "What you dictate is kept here, on this Mac." : "\(count) kept, on this Mac only"
         }
+        card.refresh()
+        plan = Plan(history.entries, now: Self.now())
+        heads.values.forEach { $0.removeFromSuperview() }
+        heads = [:]
         clear.isHidden = empty
         scroll.isHidden = empty
         glyph.isHidden = !empty
@@ -312,17 +421,30 @@ final class HistoryPane: FlippedView {
     /// Makes the rows that can be seen, and lets go of the ones that cannot.
     private func place() {
         let entries = History.shared.entries
+        if plan.rows.count != entries.count { plan = Plan(entries, now: Self.now()) }
         let tall = HistoryRow.height
-        let visible = scroll.contentView.bounds
-        let first = max(Int(visible.minY / tall) - 2, 0)
-        let last = min(Int(visible.maxY / tall) + 2, entries.count - 1)
-        for index in Array(live.keys) where index < first || index > last {
+        // A little more than can be seen, so that nothing has to be made in the middle of a scroll.
+        let visible = scroll.contentView.bounds.insetBy(dx: 0, dy: -2 * tall)
+        func seen(_ y: CGFloat, _ height: CGFloat) -> Bool { y + height > visible.minY && y < visible.maxY }
+        for (index, day) in plan.days.enumerated() {
+            guard seen(day.y, Plan.heading) else {
+                heads[index]?.removeFromSuperview()
+                heads[index] = nil
+                continue
+            }
+            let head = heads[index] ?? {
+                let label = Make.label(day.title.uppercased(), size: 10, weight: .semibold, color: Look.tertiary)
+                list.addSubview(label)
+                heads[index] = label
+                return label
+            }()
+            head.frame = CGRect(x: 24, y: day.y + 15, width: list.bounds.width - 48, height: 13)
+        }
+        for index in Array(live.keys) where index >= entries.count || !seen(plan.rows[index], tall) {
             live[index]?.removeFromSuperview()
             live[index] = nil
         }
-        guard first <= last else { return }
-        let now = Self.now()
-        for index in first...last {
+        for index in entries.indices where seen(plan.rows[index], tall) {
             let row = live[index] ?? {
                 if let row = spare.removeValue(forKey: entries[index].id) {
                     live[index] = row
@@ -337,8 +459,8 @@ final class HistoryPane: FlippedView {
                 live[index] = row
                 return row
             }()
-            row.frame = CGRect(x: 16, y: CGFloat(index) * tall, width: list.bounds.width - 32, height: tall)
-            row.set(entries[index], now: now)
+            row.frame = CGRect(x: 16, y: plan.rows[index], width: list.bounds.width - 32, height: tall)
+            row.set(entries[index])
         }
     }
 
@@ -373,13 +495,17 @@ final class HistoryPane: FlippedView {
     override func layout() {
         super.layout()
         let inset: CGFloat = 24
-        title.frame = CGRect(x: inset + 4, y: 14, width: 300, height: 26)
-        facts.frame = CGRect(x: inset + 5, y: 43, width: bounds.width - inset * 2 - 90, height: 17)
-        clear.frame = CGRect(x: bounds.width - inset - clear.fitting, y: 20, width: clear.fitting, height: QuietButton.height)
-        scroll.frame = CGRect(x: 0, y: 76, width: bounds.width, height: max(bounds.height - 76, 0))
-        list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(CGFloat(History.shared.entries.count) * HistoryRow.height + 12, scroll.frame.height))
+        let top = Self.top
+        card.frame = CGRect(x: inset, y: 20, width: bounds.width - inset * 2, height: HomeCard.height)
+        let under = card.frame.maxY + 22
+        let wide = ceil(title.attributedStringValue.size().width) + 6
+        title.frame = CGRect(x: inset, y: under, width: wide, height: 20)
+        facts.frame = CGRect(x: inset + wide + 6, y: under + 3, width: max(bounds.width - inset * 2 - wide - 110, 40), height: 16)
+        clear.frame = CGRect(x: bounds.width - inset - clear.fitting, y: under - 3, width: clear.fitting, height: QuietButton.height)
+        scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0))
+        list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(plan.height + 12, scroll.frame.height))
         let middle = bounds.width / 2
-        var y = max(((bounds.height - 76 - 190) / 2).rounded(), 20) + 76
+        var y = max(((bounds.height - top - 190) / 2).rounded(), 12) + top
         glyph.frame = CGRect(x: (middle - glyph.frame.width / 2).rounded(), y: y, width: glyph.frame.width, height: glyph.frame.height)
         y += glyph.frame.height + 28
         none.frame = CGRect(x: 0, y: y, width: bounds.width, height: 26)
@@ -937,7 +1063,7 @@ final class SettingsPane: FlippedView {
     let micAccess = PermissionControl(.microphone)
     let keyAccess = PermissionControl(.accessibility)
     let globe = PermissionControl(.globe)
-    let bottom = DotSwitch(help: "Panel at the bottom")
+    let bottom = DotSwitch(help: "Pill at the bottom")
     let words = DotSwitch(help: "Words as you speak")
     let login = DotSwitch(help: "Open at login")
     let updates = DotSwitch(help: "Look for updates daily")
@@ -1160,8 +1286,8 @@ final class SettingsPane: FlippedView {
         let loginLine = SettingRow("Open at login", control: login)
         loginRow = loginLine
         add("Dotspeak", [
-            SettingRow("Panel at the bottom", detail: "Off puts it under the menu bar", control: bottom),
-            SettingRow("Words as you speak", detail: "Off makes the panel one short line", control: words),
+            SettingRow("Pill at the bottom", detail: "Off puts it under the menu bar", control: bottom),
+            SettingRow("Words as you speak", detail: "A panel with the words, not the pill", control: words),
             loginLine,
             SettingRow("Colour", control: strip),
             SettingRow("Look for updates daily", control: updates),

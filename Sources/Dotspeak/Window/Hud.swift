@@ -4,17 +4,32 @@ import AppKit
 ///
 /// The dots are a mask over plain bars: when the voice changes only the bars' heights are set, and nothing is
 /// drawn again.
+///
+/// The small one shows it from the middle instead: the newest moment there, and older ones further out on both
+/// sides, lower the further they are.
 final class MeterView: NSView {
     static let columns = 21
     static let rows = 7
     static let pitch: CGFloat = 3
-    static let size = CGSize(width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch)
+    static let size = size(columns: columns)
+
+    static func size(columns: Int) -> CGSize {
+        CGSize(width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch)
+    }
+
+    let columns: Int
+    let fromMiddle: Bool
+    var size: CGSize { Self.size(columns: columns) }
+    /// The dots that are not lit, behind the ones that are.
+    var showsGrid = true { didSet { unlit.isHidden = !showsGrid } }
 
     private let unlit = CALayer.plain()
     private let lit = CALayer.plain()
     private let dots = CALayer.plain()
     private var bars: [CALayer] = []
-    private(set) var levels = [Float](repeating: 0, count: MeterView.columns)
+    private(set) var levels: [Float]
+    /// True while the levels are a wave of the meter's own, which is drawn as it is.
+    private var waving = false
     var colour = Look.accent { didSet { if colour != oldValue { paint() } } }
     private var drawnScale: CGFloat = 0
     private var ticker: Timer?
@@ -23,13 +38,16 @@ final class MeterView: NSView {
     /// True while the meter moves by itself.
     var isMoving: Bool { ticker != nil }
 
-    init() {
-        super.init(frame: CGRect(origin: .zero, size: Self.size))
+    init(columns: Int = MeterView.columns, fromMiddle: Bool = false) {
+        self.columns = columns
+        self.fromMiddle = fromMiddle
+        levels = [Float](repeating: 0, count: columns)
+        super.init(frame: CGRect(origin: .zero, size: Self.size(columns: columns)))
         wantsLayer = true
         layer?.addSublayer(unlit)
         layer?.addSublayer(lit)
         lit.mask = dots
-        for _ in 0..<Self.columns {
+        for _ in 0..<columns {
             let bar = CALayer.plain()
             lit.addSublayer(bar)
             bars.append(bar)
@@ -45,7 +63,7 @@ final class MeterView: NSView {
         super.layout()
         let scale = dotScale
         withoutAnimation {
-            let frame = CGRect(origin: .zero, size: Self.size)
+            let frame = CGRect(origin: .zero, size: size)
             unlit.frame = frame
             lit.frame = frame
             dots.frame = frame
@@ -53,8 +71,8 @@ final class MeterView: NSView {
                 drawnScale = scale
                 unlit.contentsScale = scale
                 dots.contentsScale = scale
-                unlit.contents = Dots.grid(columns: Self.columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.08))
-                dots.contents = Dots.grid(columns: Self.columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg())
+                unlit.contents = Dots.grid(columns: columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.08))
+                dots.contents = Dots.grid(columns: columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg())
             }
         }
         place()
@@ -81,7 +99,7 @@ final class MeterView: NSView {
     func set(_ levels: [Float]) {
         stop()
         // The newest is on the right: what there is no voice for is silence before it.
-        self.levels = Array(([Float](repeating: 0, count: Self.columns) + levels).suffix(Self.columns))
+        self.levels = Array(([Float](repeating: 0, count: columns) + levels).suffix(columns))
         place()
     }
 
@@ -95,12 +113,12 @@ final class MeterView: NSView {
     func sweep() { run(once: true) }
 
     /// How far across the wave's top is after `time`, in columns: it starts and ends out of sight.
-    static func head(at time: CFTimeInterval, period: CFTimeInterval) -> Double {
+    static func head(at time: CFTimeInterval, period: CFTimeInterval, columns: Int = MeterView.columns) -> Double {
         (time / period).truncatingRemainder(dividingBy: 1) * (Double(columns) + 8) - 4
     }
 
     /// The wave with its top at `head`.
-    static func wave(head: Double) -> [Float] {
+    static func wave(head: Double, columns: Int = MeterView.columns) -> [Float] {
         (0..<columns).map { column in
             let away = (Double(column) - head) / 2.4
             return Float(exp(-away * away))
@@ -131,13 +149,25 @@ final class MeterView: NSView {
             rest()
             return
         }
-        levels = Self.wave(head: Self.head(at: time, period: period))
+        levels = Self.wave(head: Self.head(at: time, period: period, columns: columns), columns: columns)
+        waving = true
         place()
     }
 
     private func stop() {
         ticker?.invalidate()
         ticker = nil
+        waving = false
+    }
+
+    /// The voice as it is drawn from the middle: the newest moment there, and each older one a column further
+    /// out on both sides, lower the further it is.
+    static func outwards(_ levels: [Float]) -> [Float] {
+        let middle = levels.count / 2
+        return levels.indices.map { column in
+            let away = abs(column - middle)
+            return levels[levels.count - 1 - away] * (1 - Float(away) / Float(middle + 2))
+        }
     }
 
     private func paint() {
@@ -146,24 +176,32 @@ final class MeterView: NSView {
 
     private func place() {
         withoutAnimation {
+            let shown = fromMiddle && !waving ? Self.outwards(levels) : levels
             for (column, bar) in bars.enumerated() {
-                let tall = Self.height(levels[column])
+                let tall = Self.height(shown[column])
                 bar.frame = CGRect(x: CGFloat(column) * Self.pitch, y: CGFloat((Self.rows - tall) / 2) * Self.pitch, width: Self.pitch, height: CGFloat(tall) * Self.pitch)
             }
         }
     }
 }
 
-/// What the small panel shows: the voice, a word in dots for how things stand, how long it has been, and the
-/// words as they are heard.
+/// What is on screen while a dictation runs. Most of the time that is a small dark pill with the voice in it
+/// and nothing else. When there are words to show it is a card instead: the voice, a word in dots for how
+/// things stand, how long it has been, and a line of words.
 @MainActor
 final class HudView: FlippedView {
-    /// With a line of words under the word in dots, and without one.
+    /// The card, with its line of words under the word in dots.
     nonisolated static let tall: CGFloat = 50
-    nonisolated static let short: CGFloat = 34
     nonisolated static let size = CGSize(width: 328, height: tall)
+    /// The pill.
+    nonisolated static let pill = CGSize(width: 70, height: 34)
+    static let pillFill = RGB(0x1B1B1D)
 
     let meter = MeterView()
+    /// The pill's own meter: fewer columns, the voice from the middle outwards, and no dots where it is silent.
+    let small = MeterView(columns: 11, fromMiddle: true)
+    /// Whether this is the pill. Set before the view is laid out.
+    var isPill = false { didSet { if isPill != oldValue { dress(moving: true) } } }
     /// Wide enough for the longest word the panel says, NOTHING HEARD.
     let word = DotDisplayView(columns: 79, align: .left)
     let clock = DotDisplayView(columns: 29, align: .right)
@@ -173,42 +211,66 @@ final class HudView: FlippedView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = Look.well.cg(0.97)
         layer?.cornerRadius = 16
         layer?.borderWidth = 1
-        layer?.borderColor = RGB.white.cg(0.12)
         // Its own shadow, which moves and grows with it.
         layer?.masksToBounds = false
         layer?.shadowColor = RGB.black.cg()
-        layer?.shadowOpacity = 0.5
         layer?.shadowRadius = 14
         layer?.shadowOffset = CGSize(width: 0, height: 6)
         // The newest words are the ones to see.
         line.lineBreakMode = .byTruncatingHead
         line.wantsLayer = true
         clock.showsGrid = false
-        for view in [meter, word, clock, line] as [NSView] { addSubview(view) }
+        small.showsGrid = false
+        for view in [meter, small, word, clock, line] as [NSView] { addSubview(view) }
+        dress(moving: false)
+    }
+
+    /// The pill has its meter and nothing else, and the card everything but that meter.
+    private func dress(moving: Bool) {
+        let fades = moving && window != nil
+        for (view, shown) in [(small, isPill), (meter, !isPill), (word, !isPill), (clock, !isPill)] as [(NSView, Bool)] {
+            if fades { Motion.fade(view, shown: shown, over: 0.16) } else { view.isHidden = !shown }
+        }
+        if isPill { line.isHidden = true }
+        withoutAnimation {
+            layer?.backgroundColor = (isPill ? HudView.pillFill : Look.well).cg(0.97)
+            layer?.borderColor = RGB.white.cg(isPill ? 0.16 : 0.12)
+            layer?.shadowOpacity = isPill ? 0.35 : 0.5
+            layer?.shadowRadius = isPill ? 8 : 14
+            layer?.shadowOffset = CGSize(width: 0, height: isPill ? 3 : 6)
+        }
+        needsLayout = true
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
         super.layout()
-        let oneLine = bounds.height < Self.tall
-        let top = oneLine ? ((bounds.height - word.display.size.height) / 2).rounded() : 10
+        small.frame = CGRect(origin: CGPoint(x: (bounds.width - small.size.width) / 2, y: ((bounds.height - small.size.height) / 2).rounded()), size: small.size)
+        let top: CGFloat = 10
         meter.frame = CGRect(origin: CGPoint(x: 14, y: ((bounds.height - MeterView.size.height) / 2).rounded()), size: MeterView.size)
         let left = meter.frame.maxX + 12
         word.frame = CGRect(origin: CGPoint(x: left, y: top), size: word.display.size)
         clock.frame = CGRect(origin: CGPoint(x: bounds.width - 14 - clock.display.size.width, y: top), size: clock.display.size)
         // The line waits until the card has grown enough to hold it.
-        Motion.fade(line, shown: !oneLine, over: 0.18, after: 0.07)
+        Motion.fade(line, shown: !isPill, over: 0.18, after: 0.07)
         line.frame = CGRect(x: left, y: 28, width: bounds.width - 14 - left, height: 16)
-        layer?.cornerRadius = min(16, bounds.height / 2)
+        layer?.cornerRadius = isPill ? bounds.height / 2 : min(16, bounds.height / 2)
     }
 
-    /// How tall the panel is: one short line when the words are not shown and there is nothing else to say.
-    static func height(live: Bool, note: String, message: Dictation.Message?) -> CGFloat {
-        live || message != nil || !note.isEmpty ? tall : short
+    /// What is on screen: the pill, unless there are words to show. Those are what is heard, when that is
+    /// switched on, and anything the app has to say.
+    static func form(live: Bool, note: String, message: Dictation.Message?) -> CGSize {
+        live || message != nil || !note.isEmpty ? size : pill
+    }
+
+    /// What is said after a dictation, as far as it is shown. When the words went where they were meant to
+    /// there is nothing to say, and the pill simply goes: only the card, which shows words anyway, says so.
+    static func said(_ message: Dictation.Message?, live: Bool) -> Dictation.Message? {
+        guard let message, live || !message.routine else { return nil }
+        return message
     }
 
     /// What the panel says for how a dictation stands: the word in dots, its colour, the clock, the line under
@@ -240,12 +302,16 @@ final class HudView: FlippedView {
         line.stringValue = words.line
         line.textColor = (words.said ? Look.label : Look.secondary).ns()
         meter.colour = words.colour
+        small.colour = words.colour
         switch state {
         case .listening, .locked: break
-        case .writing: meter.think()
+        case .writing:
+            meter.think()
+            small.think()
         default:
             // What is said afterwards: one wave across when the words were typed, and silence otherwise.
             if fresh, message?.good == true { meter.sweep() } else if fresh || !meter.isMoving { meter.rest() }
+            small.rest()
         }
         setAccessibilityLabel("\(words.word). \(words.line)")
     }
@@ -261,7 +327,8 @@ final class HudStage: FlippedView {
     let card: HudView
     /// The card keeps its lower edge where it is at the bottom of the screen, and its upper edge under the menu bar.
     var atBottom = true { didSet { if atBottom != oldValue { needsLayout = true } } }
-    var height = HudView.tall { didSet { if height != oldValue { needsLayout = true } } }
+    /// The pill's size, or the card's.
+    var form = HudView.size { didSet { if form != oldValue { needsLayout = true } } }
 
     init(card: HudView) {
         self.card = card
@@ -272,14 +339,14 @@ final class HudStage: FlippedView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Where the card is in the panel.
-    static func cardFrame(height: CGFloat, atBottom: Bool) -> CGRect {
-        CGRect(x: margin, y: atBottom ? size.height - margin - height : margin, width: HudView.size.width, height: height)
+    /// Where the card is in the panel: in the middle, whatever its size.
+    static func cardFrame(_ form: CGSize, atBottom: Bool) -> CGRect {
+        CGRect(x: ((size.width - form.width) / 2).rounded(), y: atBottom ? size.height - margin - form.height : margin, width: form.width, height: form.height)
     }
 
     override func layout() {
         super.layout()
-        card.frame = Self.cardFrame(height: height, atBottom: atBottom)
+        card.frame = Self.cardFrame(form, atBottom: atBottom)
     }
 }
 
@@ -293,6 +360,8 @@ final class Hud {
     let view = HudView(frame: CGRect(origin: .zero, size: HudView.size))
     let stage: HudStage
     private(set) var isShown = false
+    /// Debug: lets the panel on to the real screen in a scratch home, for a look at it.
+    static var onScreen = false
 
     private init() {
         stage = HudStage(card: view)
@@ -313,7 +382,10 @@ final class Hud {
 
     /// Follows the dictation from here on.
     func start() {
-        Dictation.shared.onLevel = { [weak self] level in self?.view.meter.push(level) }
+        Dictation.shared.onLevel = { [weak self] level in
+            self?.view.meter.push(level)
+            self?.view.small.push(level)
+        }
         NotificationCenter.default.addObserver(forName: .dictationChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
@@ -346,16 +418,18 @@ final class Hud {
 
     /// Shows a moment, or goes away when there is nothing to show in it.
     func show(_ moment: Moment, live: Bool) {
-        let wanted = moment.state != .idle || moment.message != nil
+        let message = HudView.said(moment.message, live: live)
+        let wanted = moment.state != .idle || message != nil
         if wanted {
             if !isShown { place() }
-            fit(HudView.height(live: live, note: moment.note, message: moment.message))
-            view.show(state: moment.state, heard: moment.heard, note: moment.note, message: moment.message, elapsed: moment.elapsed, key: Self.keyWords, live: live)
+            fit(HudView.form(live: live, note: moment.note, message: message))
+            view.show(state: moment.state, heard: moment.heard, note: moment.note, message: message, elapsed: moment.elapsed, key: Self.keyWords, live: live)
         }
         guard wanted != isShown else { return }
         isShown = wanted
         if wanted {
             view.meter.rest()
+            view.small.rest()
             panel.orderFrontRegardless()
             arrive()
         } else {
@@ -363,17 +437,18 @@ final class Hud {
         }
     }
 
-    /// Makes the card as tall as it has to be: at once while it is out of sight, and by growing or shrinking
+    /// Makes what is shown the pill or the card: at once while it is out of sight, and by growing or shrinking
     /// while it is shown. Says whether that was a change.
     @discardableResult
-    func fit(_ height: CGFloat) -> Bool {
-        guard stage.height != height else { return false }
+    func fit(_ form: CGSize) -> Bool {
+        guard stage.form != form else { return false }
         let change = { [self] in
-            stage.height = height
+            view.isPill = form == HudView.pill
+            stage.form = form
             stage.layoutSubtreeIfNeeded()
         }
         if isShown {
-            Motion.carry([view, view.meter, view.word, view.clock, view.line], change)
+            Motion.carry([view, view.meter, view.small, view.word, view.clock, view.line], change)
         } else {
             change()
         }
@@ -396,7 +471,7 @@ final class Hud {
         fade.timingFunction = Motion.arrive
         layer.add(fade, forKey: "arrive.opacity")
         let pop = Motion.spring("transform", stiffness: 420, damping: 27)
-        pop.fromValue = NSValue(caTransform3D: layer.scaled(0.88, dy: away))
+        pop.fromValue = NSValue(caTransform3D: layer.scaled(view.isPill ? 0.6 : 0.88, dy: view.isPill ? away * 0.4 : away))
         pop.toValue = NSValue(caTransform3D: CATransform3DIdentity)
         layer.add(pop, forKey: "arrive.transform")
     }
@@ -414,10 +489,10 @@ final class Hud {
         fade.toValue = 0
         let shrink = CABasicAnimation(keyPath: "transform")
         shrink.fromValue = NSValue(caTransform3D: seen.transform)
-        shrink.toValue = NSValue(caTransform3D: layer.scaled(0.94, dy: away * 0.6))
+        shrink.toValue = NSValue(caTransform3D: layer.scaled(view.isPill ? 0.6 : 0.94, dy: view.isPill ? away * 0.3 : away * 0.6))
         let both = CAAnimationGroup()
         both.animations = [fade, shrink]
-        both.duration = 0.18
+        both.duration = view.isPill ? 0.14 : 0.18
         both.timingFunction = Motion.leave
         both.fillMode = .forwards
         both.isRemovedOnCompletion = false
@@ -454,7 +529,7 @@ final class Hud {
     private func place() {
         stage.atBottom = Preferences.shared.panelAtBottom
         // In a scratch home the panel stays far off screen, like every window of a test run.
-        guard !MainWindow.offScreen else {
+        guard !MainWindow.offScreen || Self.onScreen else {
             panel.setFrameOrigin(CGPoint(x: -30000, y: -20000))
             return
         }

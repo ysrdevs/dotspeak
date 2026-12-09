@@ -63,6 +63,16 @@ final class History {
     /// How many words were written down in all that is kept.
     var words: Int { entries.reduce(0) { $0 + $1.words } }
 
+    /// How fast they were spoken, in words a minute, once there is enough to tell.
+    var speed: Int? { Self.speed(entries) }
+
+    static func speed(_ entries: [Entry]) -> Int? {
+        let seconds = entries.reduce(0) { $0 + $1.seconds }
+        let words = entries.reduce(0) { $0 + $1.words }
+        guard seconds >= 1, words > 0 else { return nil }
+        return Int((Double(words) / seconds * 60).rounded())
+    }
+
     private func save() {
         if entries.isEmpty {
             try? FileManager.default.removeItem(at: file)
@@ -90,6 +100,19 @@ extension Words {
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
         formatter.setLocalizedDateFormatFromTemplate(calendar.isDate(date, equalTo: now, toGranularity: .year) ? "d MMM" : "d MMM y")
         return formatter.string(from: date)
+    }
+
+    /// The time of day alone: "9:41 AM".
+    static func time(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter.string(from: date)
+    }
+
+    /// The day something happened on: "Today", "Yesterday", "3 Mar".
+    static func day(_ date: Date, now: Date = Date()) -> String {
+        Calendar.current.isDate(date, inSameDayAs: now) ? "Today" : when(date, now: now)
     }
 
     /// How long something took: "6 s", "1 min 20 s".

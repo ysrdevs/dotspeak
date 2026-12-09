@@ -19,7 +19,8 @@ enum DebugTools {
         let capture = App.environment["DOTSPEAK_CAPTURE"]
         let icon = App.environment["DOTSPEAK_CAPTURE_ICON"]
         let film = App.environment["DOTSPEAK_FILM"]
-        guard wantsTest != nil || capture != nil || icon != nil || film != nil else { return false }
+        let look = App.environment["DOTSPEAK_LOOK"].flatMap(Double.init)
+        guard wantsTest != nil || capture != nil || icon != nil || film != nil || look != nil else { return false }
         guard App.scratchHome != nil else {
             print("Set DOTSPEAK_HOME to a scratch folder first.")
             exit(2)
@@ -37,8 +38,32 @@ enum DebugTools {
             DispatchQueue.main.async { Film.shoot(to: film) }
         } else if let capture {
             DispatchQueue.main.async { captureDemo(to: capture) }
+        } else if let look {
+            DispatchQueue.main.async { lookAtPill(for: look) }
         }
         return true
+    }
+
+    /// DOTSPEAK_LOOK=<seconds> puts the pill on the real screen for that long, with a made-up voice: it
+    /// listens, writes for a moment and goes. With DOTSPEAK_MOVES=1 it moves as it does for real.
+    private static func lookAtPill(for seconds: Double) {
+        Hud.onScreen = true
+        let hud = Hud.shared
+        hud.show(Hud.Moment(state: .listening), live: false)
+        var ticks = 0
+        let voice = Timer(timeInterval: 1.0 / 18, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                ticks += 1
+                hud.view.small.push(Demo.voice[ticks % Demo.voice.count])
+            }
+        }
+        RunLoop.main.add(voice, forMode: .common)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+            voice.invalidate()
+            hud.show(Hud.Moment(state: .writing), live: false)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 0.9) { hud.show(Hud.Moment(), live: false) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds + 1.4) { exit(0) }
     }
 
     private static func captureDemo(to path: String) {
@@ -184,6 +209,7 @@ enum Film {
             hud.panel.setFrameOrigin(CGPoint(x: -30000, y: -20000))
             if let moment { hud.show(moment, live: live) }
             hud.view.meter.set(Demo.voice)
+            hud.view.small.set(Demo.voice)
         }
         switch name {
         case "hud-in":
@@ -200,7 +226,7 @@ enum Film {
         case "hud-typed":
             stageHud(Hud.Moment(state: .writing, elapsed: 5), live: false)
             return Scene(view: hud.stage, times: [0, 60, 120, 180, 240, 300, 380, 520]) {
-                hud.show(Hud.Moment(message: Dictation.Message(title: "TYPED", detail: Demo.said[0].text, good: true)), live: false)
+                hud.show(Hud.Moment(message: Dictation.Message(title: "TYPED", detail: Demo.said[0].text, good: true, routine: true)), live: false)
             }
         case "pane":
             Demo.fill()

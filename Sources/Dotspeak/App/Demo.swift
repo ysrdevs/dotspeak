@@ -61,13 +61,14 @@ enum Demo {
         case "dictionary": pane = .dictionary
         case "snippets": pane = .snippets
         case "settings": pane = .settings
-        case "welcome", "welcome-access", "welcome-models": pane = .welcome
+        case "welcome", "welcome-access", "welcome-models", "welcome-try": pane = .welcome
         default: pane = .history
         }
         if scene == "welcome-models" { pretendModels() }
         MainWindow.shared.show(pane)
         if scene == "welcome-access" { MainWindow.shared.root.welcome.go(to: .access, moving: false) }
         if scene == "welcome-models" { MainWindow.shared.root.welcome.go(to: .models, moving: false) }
+        if scene == "welcome-try" { MainWindow.shared.root.welcome.go(to: .practice, moving: false) }
         return MainWindow.shared.root
     }
 
@@ -81,11 +82,11 @@ enum Demo {
         hud.panel.setFrameOrigin(CGPoint(x: -30000, y: -20000))
         hud.panel.orderFrontRegardless()
         let view = hud.view
-        hud.fit(scene == "hud-short" ? HudView.short : HudView.tall)
+        hud.fit(scene == "hud-short" ? HudView.pill : HudView.size)
         switch scene {
         case "hud-short":
             view.show(state: .listening, heard: "Hi Priya, thanks for the notes.", note: "", message: nil, elapsed: 5, key: "fn", live: false)
-            view.meter.set(voice)
+            view.small.set(voice)
         case "hud-locked":
             view.show(state: .locked, heard: "", note: "", message: nil, elapsed: 2, key: "fn")
             view.meter.set(Array(voice.suffix(6)))

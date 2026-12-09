@@ -370,12 +370,12 @@ final class ModelIntroRow: FlippedView {
 }
 
 /// What the window shows the first time the app is opened, a page at a time: what Dotspeak does, what macOS
-/// will ask about, and the models that can write the words down. Nothing here asks macOS by itself, and
-/// nothing is downloaded until its button is pressed.
+/// will ask about, the models that can write the words down, and a box to try a dictation in. Nothing here
+/// asks macOS by itself, and nothing is downloaded until its button is pressed.
 @MainActor
 final class WelcomePane: FlippedView {
     enum Step: Int, CaseIterable {
-        case hello, access, models
+        case hello, access, models, practice
     }
 
     /// Debug: how the models are made to look for a picture, whatever is on this Mac.
@@ -385,13 +385,16 @@ final class WelcomePane: FlippedView {
     private let hello = FlippedView()
     private let access = FlippedView()
     private let models = FlippedView()
+    private let practice = FlippedView()
 
     // What Dotspeak does, with the panel doing it.
     private let glyph = GlyphView(Dots.wave, pitch: 5)
     private let title = Make.label("Welcome to Dotspeak", size: 22, weight: .semibold, color: Look.text)
     private let line = Make.label("Hold a key and speak. Your words are typed at the cursor, all on this Mac.", size: 13, color: Look.secondary)
-    let demo = HudView(frame: CGRect(origin: .zero, size: HudView.size))
-    private let caption = Make.label("This small panel is all you see while you dictate.", size: 12, color: Look.tertiary)
+    let demo = HudView(frame: CGRect(origin: .zero, size: HudView.pill))
+    /// The words, where the pill was, once they are typed.
+    let typed = Make.label(WelcomePane.sentence, size: 13.5, color: Look.label)
+    private let caption = Make.label("This small pill is all you see while you dictate.", size: 12, color: Look.tertiary)
     private var ticker: Timer?
     private var began: CFTimeInterval = 0
     private var ticks = 0
@@ -412,6 +415,15 @@ final class WelcomePane: FlippedView {
     let modelRows: [ModelIntroRow] = [ModelIntroRow(.nano), ModelIntroRow(.transcribe), ModelIntroRow(.parakeet)]
     private let modelsNote = Make.label("Or go on without one: macOS's own recognition needs no download. Settings has all of this too.", size: 12, color: Look.tertiary)
 
+    // Trying it.
+    private let practiceTitle = Make.label("Try it", size: 22, weight: .semibold, color: Look.text)
+    private let practiceLine = Make.label(size: 13, color: Look.secondary)
+    let box = FieldBox(placeholder: "Your words land here", lines: 3)
+    let status = Make.label(size: 12, color: Look.tertiary)
+    /// How many dictations had ended in words when the page was opened: one more, and it has been tried.
+    private var writtenBefore = 0
+    var tried: Bool { Dictation.shared.written > writtenBefore }
+
     let start = PillButton("Continue")
     let back = QuietButton("Back")
     let dots = StepDots(count: Step.allCases.count)
@@ -423,8 +435,11 @@ final class WelcomePane: FlippedView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        for label in [title, line, caption, accessTitle, accessLine, promise, modelsTitle, modelsLine, modelsNote] { label.alignment = .center }
-        for view in [glyph, title, line, demo, caption] as [NSView] { hello.addSubview(view) }
+        for label in [title, line, typed, caption, accessTitle, accessLine, promise, modelsTitle, modelsLine, modelsNote, practiceTitle, practiceLine, status] { label.alignment = .center }
+        for view in [practiceTitle, practiceLine, box, status] as [NSView] { practice.addSubview(view) }
+        demo.isPill = true
+        typed.isHidden = true
+        for view in [glyph, title, line, demo, typed, caption] as [NSView] { hello.addSubview(view) }
         for row in rows { card.addSubview(row) }
         for view in [accessTitle, accessLine, card, promise] as [NSView] { access.addSubview(view) }
         for row in modelRows {
@@ -457,13 +472,16 @@ final class WelcomePane: FlippedView {
         NotificationCenter.default.addObserver(forName: Models.changed, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if self?.isHidden == false { self?.refreshModels() } }
         }
+        NotificationCenter.default.addObserver(forName: .dictationChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.isHidden == false { self?.follow() } }
+        }
         show(step, moving: false)
         refresh()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private var pages: [FlippedView] { [hello, access, models] }
+    private var pages: [FlippedView] { [hello, access, models, practice] }
     private var rows: [PermissionRow] { [microphone, accessibility, globe] }
     /// The rows that apply: the 🌐 key only matters while fn is the key that is held.
     var shownRows: [PermissionRow] { rows.filter { !$0.isHidden } }
@@ -485,7 +503,11 @@ final class WelcomePane: FlippedView {
 
     private func show(_ next: Step, from before: Step? = nil, moving: Bool) {
         let page = pages[next.rawValue]
-        start.title = next == Step.allCases.last ? "Get Started" : "Continue"
+        if next == .practice, before != .practice {
+            writtenBefore = Dictation.shared.written
+            box.text = ""
+        }
+        follow()
         dots.current = next.rawValue
         let moves = moving && Motion.on && window != nil && !isHidden
         if moves {
@@ -500,6 +522,7 @@ final class WelcomePane: FlippedView {
                 other.isHidden = index != next.rawValue
             }
             tend()
+            aim()
             return
         }
         // The old page leaves towards where it came from, and the new one's parts arrive one after another.
@@ -515,15 +538,51 @@ final class WelcomePane: FlippedView {
             delay += 0.045
         }
         tend()
+        aim()
     }
 
     /// The parts of a page in the order they arrive.
     private func arriving(on step: Step) -> [NSView] {
         switch step {
-        case .hello: return [glyph, title, line, demo, caption]
+        case .hello: return [glyph, title, line, typed.isHidden ? demo : typed, caption]
         case .access: return [accessTitle, accessLine, card] + shownRows + [promise]
         case .models: return [modelsTitle, modelsLine, modelCard] + modelRows + [modelsNote]
+        case .practice: return [practiceTitle, practiceLine, box, status]
         }
+    }
+
+    // MARK: Trying it
+
+    /// What the page says under its box, for how a dictation stands.
+    static func practiceWords(state: Dictation.State, message: Dictation.Message?, tried: Bool, key: String) -> (words: String, warns: Bool) {
+        switch state {
+        case .listening: return ("Listening. Let go when you are done.", false)
+        case .locked: return ("Listening. Press \(key) again when you are done.", false)
+        case .writing: return ("Writing it down", false)
+        case .idle:
+            if let message, !message.good {
+                let detail = message.detail.hasSuffix(".") ? String(message.detail.dropLast()) : message.detail
+                return (detail + ".", true)
+            }
+            return (tried ? "That is all there is to it." : "Waiting for \(key)", false)
+        }
+    }
+
+    /// Keeps the page for trying it in step with the dictation, and the button with the page.
+    private func follow() {
+        start.title = step == .practice ? (tried ? "Get Started" : "Skip") : "Continue"
+        guard step == .practice else { return }
+        let dictation = Dictation.shared
+        let words = Self.practiceWords(state: dictation.state, message: dictation.message, tried: tried, key: Hud.keyWords)
+        status.stringValue = words.words
+        status.textColor = (words.warns ? Look.red : (dictation.state == .idle && !tried ? Look.tertiary : Look.accent)).ns()
+        needsLayout = true
+    }
+
+    /// The box takes the typing, so that the words dictated on this page land in it.
+    private func aim() {
+        guard step == .practice, !isHidden, let window, window.firstResponder !== box.field.currentEditor() else { return }
+        window.makeFirstResponder(box.field)
     }
 
     // MARK: The panel on the first page
@@ -563,10 +622,12 @@ final class WelcomePane: FlippedView {
         tick()
     }
 
-    /// The panel as a picture shows it: listening, with a voice and the whole sentence.
+    /// The pill as a picture shows it: listening, with a voice.
     private func rest() {
-        demo.show(state: .listening, heard: Self.sentence, note: "", message: nil, elapsed: 5, key: "fn")
-        demo.meter.set(Demo.voice)
+        demo.isHidden = false
+        typed.isHidden = true
+        demo.show(state: .listening, heard: "", note: "", message: nil, elapsed: 5, key: "fn", live: false)
+        demo.small.set(Demo.voice)
     }
 
     /// How the made-up dictation stands after `time`: it listens, writes, says Typed, and begins again.
@@ -584,11 +645,14 @@ final class WelcomePane: FlippedView {
     private func tick() {
         let now = Self.moment(at: CACurrentMediaTime() - began)
         ticks += 1
-        let message = now.typed ? Dictation.Message(title: "TYPED", detail: Self.sentence, good: true) : nil
-        demo.show(state: now.state, heard: now.heard, note: "", message: message, elapsed: now.elapsed, key: "fn")
+        // The pill goes the moment the words are typed, and they are there instead.
+        Motion.fade(demo, shown: !now.typed, over: 0.14)
+        Motion.fade(typed, shown: now.typed, over: 0.2)
+        guard !now.typed else { return }
+        demo.show(state: now.state, heard: "", note: "", message: nil, elapsed: now.elapsed, key: "fn", live: false)
         // A voice that rises and falls like speech, and is quiet before the first word.
         if now.state == .listening {
-            demo.meter.push(now.elapsed < 0.4 || now.elapsed > 4 ? 0.04 : Demo.voice[ticks % Demo.voice.count])
+            demo.small.push(now.elapsed < 0.4 || now.elapsed > 4 ? 0.04 : Demo.voice[ticks % Demo.voice.count])
         }
     }
 
@@ -612,6 +676,8 @@ final class WelcomePane: FlippedView {
         accessibility.set(name: "Accessibility", need: "Recommended", needed: false, why: held + without)
         globe.isHidden = key != .fn
         globe.set(name: "The 🌐 key", need: "For fn", needed: false, why: "macOS uses this key too. Set “Press 🌐 key to” to “Do Nothing”, or pick another key in Settings.")
+        practiceLine.stringValue = "Hold \(Hud.keyWords) and say a few words. Let go, and they are typed here."
+        follow()
         let shown = shownRows
         for row in rows { row.ruled = row !== shown.last }
         refreshModels()
@@ -641,7 +707,8 @@ final class WelcomePane: FlippedView {
         y += 28 + 8
         line.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 18)
         y += 18 + 36
-        demo.frame = CGRect(x: (middle - HudView.size.width / 2).rounded(), y: y, width: HudView.size.width, height: HudView.tall)
+        demo.frame = CGRect(x: (middle - HudView.pill.width / 2).rounded(), y: y + ((HudView.tall - HudView.pill.height) / 2).rounded(), width: HudView.pill.width, height: HudView.pill.height)
+        typed.frame = CGRect(x: 16, y: y + ((HudView.tall - 18) / 2).rounded(), width: bounds.width - 32, height: 18)
         y += HudView.tall + 14
         caption.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
 
@@ -675,5 +742,17 @@ final class WelcomePane: FlippedView {
         }
         y += modelsTall + 16
         modelsNote.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
+
+        // Trying it.
+        let boxWide = min(width, 440)
+        tall = 28 + 8 + 18 + 24 + 76 + 14 + 16
+        y = max(((room - tall) / 2).rounded(), 24)
+        practiceTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 28)
+        y += 28 + 8
+        practiceLine.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 18)
+        y += 18 + 24
+        box.frame = CGRect(x: (middle - boxWide / 2).rounded(), y: y, width: boxWide, height: 76)
+        y += 76 + 14
+        status.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
     }
 }

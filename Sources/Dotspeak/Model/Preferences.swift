@@ -232,7 +232,7 @@ final class Preferences {
         set { store.set(newValue, for: "panelAtBottom") }
     }
 
-    /// Whether the panel shows the words while they are spoken. Without them it is one short line.
+    /// Whether the panel shows the words while they are spoken. Without them it is only a pill.
     var showsWords: Bool {
         get { flag("showsWords", false) }
         set { store.set(newValue, for: "showsWords") }

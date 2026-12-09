@@ -100,20 +100,18 @@ final class NavRow: HoverView {
     }
 }
 
-/// The side of the window: where to go, and how to dictate.
+/// The side of the window: where to go. Settings is at its foot.
 @MainActor
 final class Sidebar: FlippedView {
     static let width: CGFloat = 224
     static let top: CGFloat = 52
 
     let rows: [NavRow] = [
-        NavRow(.history, title: "History", symbol: "clock"),
+        NavRow(.history, title: "Home", symbol: "house"),
         NavRow(.dictionary, title: "Dictionary", symbol: "character.book.closed"),
         NavRow(.snippets, title: "Snippets", symbol: "text.quote"),
         NavRow(.settings, title: "Settings", symbol: "gearshape"),
     ]
-    let key = DotDisplayView(columns: 91, align: .left)
-    let hint = Make.label(size: 11.5, color: Look.secondary)
     let setup = QuietButton("Finish Setup")
     var onChoose: (RootView.Pane) -> Void = { _ in }
     /// The patch behind the row that is chosen.
@@ -128,16 +126,12 @@ final class Sidebar: FlippedView {
         chosen.zPosition = -1
         chosen.opacity = 0
         layer?.addSublayer(chosen)
-        hint.maximumNumberOfLines = 2
-        hint.lineBreakMode = .byWordWrapping
-        hint.cell?.wraps = true
-        key.showsGrid = false
         for row in rows {
             row.onClick = { [weak self] in self?.onChoose(row.pane) }
             addSubview(row)
         }
         setup.action = { [weak self] in self?.onChoose(.welcome) }
-        for view in [key, hint, setup] as [NSView] { addSubview(view) }
+        addSubview(setup)
         for name in [History.changed, .entriesChanged, .shortcutsChanged, .trustChanged, .lookChanged] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
@@ -160,12 +154,12 @@ final class Sidebar: FlippedView {
         return parts.joined(separator: " ")
     }
 
-    /// How to dictate as things stand: the key in dots, and a line under it.
-    static func howTo() -> (dots: String, line: String) {
+    /// How to dictate as things stand: the key in dots, a line under it, and the same in a few words.
+    static func howTo() -> (dots: String, line: String, short: String) {
         let key = Preferences.shared.holdKey
-        if key != .none, Trust.granted { return ("HOLD \(key.dots)", "and speak. Tap it twice to go on with nothing held.") }
-        if let shortcut = Hotkeys.shortcut { return (dotWords(shortcut), "Hold it and speak. Tap it twice to go on with nothing held.") }
-        return ("NO KEY SET", "Choose a key in Settings.")
+        if key != .none, Trust.granted { return ("HOLD \(key.dots)", "and speak. Tap it twice to go on with nothing held.", "and speak, in any app") }
+        if let shortcut = Hotkeys.shortcut { return (dotWords(shortcut), "Hold it and speak. Tap it twice to go on with nothing held.", "Hold it and speak, in any app") }
+        return ("NO KEY SET", "Choose a key in Settings.", "Choose a key in Settings")
     }
 
     var selected: RootView.Pane? {
@@ -209,29 +203,25 @@ final class Sidebar: FlippedView {
             row.count.stringValue = number > 0 ? "\(number)" : ""
             row.redraw()
         }
-        let how = Self.howTo()
-        key.set(how.dots, lit: Look.accent)
-        hint.stringValue = how.line
         setup.isHidden = !Setup.missing
         needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        for (index, row) in rows.enumerated() {
+        // Settings is at the foot, and the rest at the top.
+        var index = 0
+        for row in rows where row.pane != .settings {
             row.frame = CGRect(x: 10, y: Self.top + CGFloat(index) * (NavRow.height + 2), width: bounds.width - 20, height: NavRow.height)
+            index += 1
         }
+        var y = bounds.height - 12 - NavRow.height
+        rows.first { $0.pane == .settings }?.frame = CGRect(x: 10, y: y, width: bounds.width - 20, height: NavRow.height)
         mark(moving: false)
-        var y = bounds.height - 18
         if !setup.isHidden {
-            y -= QuietButton.height
+            y -= 12 + QuietButton.height
             setup.frame = CGRect(x: 18, y: y, width: setup.fitting, height: QuietButton.height)
-            y -= 14
         }
-        y -= 32
-        hint.frame = CGRect(x: 20, y: y, width: bounds.width - 40, height: 32)
-        y -= 8 + key.display.size.height
-        key.frame = CGRect(origin: CGPoint(x: 20, y: y), size: key.display.size)
     }
 }
 
@@ -302,6 +292,9 @@ final class RootView: FlippedView {
 
     func refresh() {
         sidebar.selected = pane == .welcome ? nil : pane
+        // The introduction has the window to itself.
+        sidebar.isHidden = pane == .welcome
+        needsLayout = true
         history.isHidden = pane != .history
         dictionary.isHidden = pane != .dictionary
         snippets.isHidden = pane != .snippets
@@ -319,10 +312,12 @@ final class RootView: FlippedView {
         super.layout()
         sidebar.frame = CGRect(x: 0, y: 0, width: Sidebar.width, height: bounds.height)
         let rest = CGRect(x: Sidebar.width, y: 0, width: bounds.width - Sidebar.width, height: bounds.height)
-        for view in [history, dictionary, snippets, settings, welcome] as [NSView] { view.frame = rest }
+        for view in [history, dictionary, snippets, settings] as [NSView] { view.frame = rest }
+        welcome.frame = bounds
         withoutAnimation {
             edge.frame = CGRect(x: Sidebar.width - 1, y: 0, width: 1, height: bounds.height)
             edge.zPosition = 10
+            edge.isHidden = sidebar.isHidden
         }
     }
 }

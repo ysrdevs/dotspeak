@@ -26,6 +26,8 @@ final class Dictation {
         var title: String
         var detail: String
         var good: Bool
+        /// True when it only says that things went as they were meant to: the pill does not stay for it.
+        var routine = false
     }
 
     private(set) var state = State.idle
@@ -50,6 +52,8 @@ final class Dictation {
     private var shownSecond = -1
     /// How many times the microphone was opened in this run. For checks.
     private(set) var begun = 0
+    /// How many dictations ended in words, typed or copied.
+    private(set) var written = 0
 
     /// The key must stay down this long before the microphone opens: fn with an arrow key is not a dictation.
     static var settle: TimeInterval = 0.15
@@ -121,7 +125,7 @@ final class Dictation {
     func escape() {
         let was = isListening
         act(logic.abandon())
-        if was { say("CANCELLED", "Nothing was typed", good: false) }
+        if was { say("CANCELLED", "Nothing was typed", good: false, routine: true) }
     }
 
     /// From the menu: starts listening with nothing held, or ends a dictation that is running.
@@ -278,11 +282,12 @@ final class Dictation {
             return
         }
         let outcome = Typist.type(text)
+        written += 1
         History.shared.add(Entry(date: Date(), text: text, heard: said, app: app, seconds: seconds, words: Rules.wordCount(text), copied: outcome == .copied))
         // Whoever has dictated needs no welcome any more.
         if !Preferences.shared.welcomed { Preferences.shared.welcomed = true }
         if outcome == .typed {
-            say("TYPED", Self.firstLine(text), good: true)
+            say("TYPED", Self.firstLine(text), good: true, routine: true)
         } else {
             say("COPIED", Typist.secureInput ? "A password field is open. Paste with ⌘V" : "Paste it with ⌘V", good: true)
         }
@@ -315,8 +320,8 @@ final class Dictation {
     }
 
     /// Shows a word on the panel for a moment.
-    private func say(_ title: String, _ detail: String, good: Bool) {
-        let next = Message(title: title, detail: detail, good: good)
+    private func say(_ title: String, _ detail: String, good: Bool, routine: Bool = false) {
+        let next = Message(title: title, detail: detail, good: good, routine: routine)
         message = next
         changed()
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.linger) { [weak self] in

@@ -15,11 +15,17 @@ The speech is written down on this Mac: by macOS's own recognition, or by a mode
 - **⌃⌥Space** starts and finishes a dictation too, and needs no permission.
 - **esc** cancels, and nothing is typed.
 
-A small panel at the bottom of the screen shows that Dotspeak is listening. It is one short line; **Words as you speak** in Settings adds the words as they are heard, as in the picture above. The panel can sit under the menu bar instead. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
+A small pill at the bottom of the screen shows that Dotspeak is listening, and it is gone the moment your words are typed.
+
+![The pill while listening: a dark pill with a small meter of dots](docs/pill.png)
+
+**Words as you speak** in Settings shows a panel with the words as they are heard instead, as in the picture at the top. Either can sit under the menu bar. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
 
 The text goes in by paste. Whatever was on the clipboard is put back a moment later, and clipboard managers are told to leave the dictation out.
 
-![History: every dictation with its time, its length and the app it was typed into](docs/history.png)
+**Home** shows the key to hold, the microphone in use and how much you have dictated, then every dictation a day at a time.
+
+![Home: the key, the microphone and the words dictated, then each dictation with its time, its length and the app it was typed into](docs/home.png)
 
 ## Who writes the words down
 
@@ -30,15 +36,15 @@ The text goes in by paste. Whatever was on the clipboard is put back a moment la
 | Transcribe 2 Nano | Arabic, Chinese, Dutch, English, French, German, Greek, Italian, Japanese, Korean, Polish, Portuguese, Spanish, Vietnamese | 448 MB |
 | Transcribe 2 | The same 14 | 2.1 GB |
 
-The first time it opens, Dotspeak shows the three models with a Download button each, and recommends Transcribe 2 Nano: the smallest and the fastest. You can go on without one. **Introduction** in Settings shows it again.
+The first time it opens, Dotspeak shows the three models with a Download button each, and recommends Transcribe 2 Nano: the smallest and the fastest. You can go on without one. The last page is a field to try a dictation in. **Introduction** in Settings shows it all again.
 
-![The introduction's last page: the three models, one in use, one downloading and one not yet downloaded](docs/models.png)
+![The introduction's models page: the three models, one in use, one downloading and one not yet downloaded](docs/models.png)
 
 In Settings, **Models** has a Download button for each too, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
 
 **Language** can be a language, the Mac's own, or **Automatic**. With Automatic a model tells which of its languages is spoken, one dictation at a time. macOS's own recognition cannot do that, and listens for the Mac's language.
 
-With a model chosen, the panel still shows macOS's words while you speak. When you let go, the model writes the text from the whole recording, which takes well under a second for most dictations. If the model does not know the language chosen, or fails, macOS's words are typed.
+With a model chosen, the words panel still shows macOS's words while you speak. When you let go, the model writes the text from the whole recording, which takes well under a second for most dictations. If the model does not know the language chosen, or fails, macOS's words are typed.
 
 Transcribe 2 is the large model Nano is the small one of: slower, though still about a second for half a minute of speech on a recent Mac, and it wants about 3 GB of memory.
 
@@ -132,7 +138,7 @@ In a password field the text is copied and not typed.
 - A model is downloaded from Hugging Face or GitHub when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
 - History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
 - Dotspeak watches for its one key. It does not read what you type.
-- The microphone is open only while Dotspeak is listening, and the panel shows when it is.
+- The microphone is open only while Dotspeak is listening, and the pill shows when it is.
 - The local server is off unless you switch it on, and then answers this Mac alone.
 - Once a day Dotspeak asks GitHub which version is newest. That can be switched off. Apart from a model you ask for, it uses the network for nothing else.
 

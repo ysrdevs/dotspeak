@@ -91,6 +91,7 @@ extension App {
     static let credits = """
         Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML conversion is by FluidInference.
         Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0.
+        Spokenly Cleanup 1 by Spokenly, under Apache 2.0, is a fine-tune of Alibaba Cloud's Qwen3-0.6B-Base.
         """
 
     @MainActor
@@ -276,74 +277,97 @@ final class Models: NSObject {
         }
     }
 
-    // MARK: - What times the words of the Transcribe models
+    // MARK: - What is fetched apart from the models that write
 
-    nonisolated static let wordsFolder = root.appendingPathComponent(WordFiles.folderName, isDirectory: true)
+    nonisolated static func folder(_ extra: Extra) -> URL { root.appendingPathComponent(extra.folderName, isDirectory: true) }
 
-    /// How far their download has come, from 0 to 1. Nil when none is going.
-    private(set) var wordsProgress: Double?
-    /// Why the last download of them stopped, in a few words.
-    private(set) var wordsProblem: String?
-    private var wordsTask: Task<Void, Never>?
+    /// How far each of their downloads has come, from 0 to 1.
+    private(set) var extraProgress: [Extra: Double] = [:]
+    /// Why the last download of each stopped, in a few words.
+    private(set) var extraProblems: [Extra: String] = [:]
+    private var extraTasks: [Extra: Task<Void, Never>] = [:]
 
     /// Every file is there and as long as it should be.
-    var hasWordFiles: Bool {
-        WordFiles.files.allSatisfy { file in
-            let size = (try? FileManager.default.attributesOfItem(atPath: Self.wordsFolder.appendingPathComponent(file.path).path)[.size] as? NSNumber)?.int64Value
+    func has(_ extra: Extra) -> Bool {
+        let folder = Self.folder(extra)
+        let files = extra.files
+        return !files.isEmpty && files.allSatisfy { file in
+            let size = (try? FileManager.default.attributesOfItem(atPath: folder.appendingPathComponent(file.path).path)[.size] as? NSNumber)?.int64Value
             return size == file.size
         }
     }
 
-    var isFetchingWordFiles: Bool { wordsTask != nil }
+    func isFetching(_ extra: Extra) -> Bool { extraTasks[extra] != nil }
 
     /// Whether there is somewhere to fetch them from. In a test run the network is never used.
-    var canFetchWordFiles: Bool {
-        guard let first = WordFiles.sources.first?.base else { return false }
+    func canFetch(_ extra: Extra) -> Bool {
+        guard let first = extra.sources.first?.base else { return false }
         return App.scratchHome == nil || first.isFileURL
     }
 
-    func fetchWordFiles(then done: @escaping (Bool) -> Void = { _ in }) {
-        let sources = WordFiles.sources
-        guard wordsTask == nil, !hasWordFiles, canFetchWordFiles else {
-            done(hasWordFiles)
+    func fetch(_ extra: Extra, then done: @escaping (Bool) -> Void = { _ in }) {
+        let sources = extra.sources
+        guard extraTasks[extra] == nil, !has(extra), canFetch(extra) else {
+            done(has(extra))
             return
         }
-        wordsProblem = nil
-        wordsProgress = 0
+        extraProblems[extra] = nil
+        extraProgress[extra] = 0
         told()
-        let total = max(WordFiles.bytes, 1)
-        wordsTask = Task { [weak self] in
-            let problem = await Self.bring(WordFiles.files, from: sources, to: Self.wordsFolder) { got in
+        let files = extra.files
+        let total = max(extra.bytes, 1)
+        let folder = Self.folder(extra)
+        extraTasks[extra] = Task { [weak self] in
+            let problem = await Self.bring(files, from: sources, to: folder) { got in
                 Task { @MainActor in
-                    guard let self, self.wordsTask != nil else { return }
+                    guard let self, self.extraTasks[extra] != nil else { return }
                     let now = min(Double(got) / Double(total), 1)
-                    if abs(now - (self.wordsProgress ?? 0)) >= 0.005 || got == total {
-                        self.wordsProgress = now
+                    if abs(now - (self.extraProgress[extra] ?? 0)) >= 0.005 || got == total {
+                        self.extraProgress[extra] = now
                         self.told()
                     }
                 }
             }
             guard let self else { return }
-            self.wordsTask = nil
-            self.wordsProgress = nil
-            if let problem, !problem.isEmpty { self.wordsProblem = problem }
+            self.extraTasks[extra] = nil
+            self.extraProgress[extra] = nil
+            if let problem, !problem.isEmpty { self.extraProblems[extra] = problem }
+            let arrived = problem == nil && self.has(extra)
+            // The model that tidies is fetched to be used: it is switched on and loaded when it has come.
+            if arrived, extra == .cleanup {
+                Preferences.shared.polishes = true
+                if Polisher.wanted { Polisher.shared.prepare() }
+            }
             self.told()
-            done(problem == nil && self.hasWordFiles)
+            done(arrived)
         }
     }
 
-    func stopWordFiles() {
-        wordsTask?.cancel()
+    func stop(_ extra: Extra) {
+        extraTasks[extra]?.cancel()
     }
 
-    func removeWordFiles() {
-        stopWordFiles()
-        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: Self.wordsFolder, resultingItemURL: nil)) == nil {
-            try? FileManager.default.removeItem(at: Self.wordsFolder)
+    func remove(_ extra: Extra) {
+        stop(extra)
+        if extra == .cleanup { Polisher.shared.forget() }
+        let folder = Self.folder(extra)
+        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)) == nil {
+            try? FileManager.default.removeItem(at: folder)
         }
-        wordsProblem = nil
+        extraProblems[extra] = nil
         told()
     }
+
+    // What times the words of the Transcribe models, by the names it had before there were two of these.
+    nonisolated static let wordsFolder = folder(.words)
+    var wordsProgress: Double? { extraProgress[.words] }
+    var wordsProblem: String? { extraProblems[.words] }
+    var hasWordFiles: Bool { has(.words) }
+    var isFetchingWordFiles: Bool { isFetching(.words) }
+    var canFetchWordFiles: Bool { canFetch(.words) }
+    func fetchWordFiles(then done: @escaping (Bool) -> Void = { _ in }) { fetch(.words, then: done) }
+    func stopWordFiles() { stop(.words) }
+    func removeWordFiles() { remove(.words) }
 
     func stop(_ engine: Engine) {
         tasks[engine]?.cancel()

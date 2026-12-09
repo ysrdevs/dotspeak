@@ -272,8 +272,36 @@ final class Dictation {
         changed()
     }
 
+    /// How long the model that tidies may take over a text before the text is typed as it is: a second,
+    /// and more for a long one.
+    static func tidyingTime(for text: String) -> TimeInterval { tidyingStart + Double(text.count) * 0.004 }
+    static var tidyingStart: TimeInterval = 1
+
     private func write(_ said: String, seconds: Double) {
-        let text = Rules.apply(said, Preferences.shared.rules(for: said))
+        let options = Preferences.shared.rules(for: said)
+        let text = Rules.apply(said, options)
+        // A model goes over the text when one is asked for, loaded, and knows the language. One that is
+        // still loading, or slow, does not hold the words back.
+        guard Polisher.wanted, Polisher.shared.isReady, Polish.wants(text, language: options.language, snippets: options.snippets) else {
+            land(text, said: said, seconds: seconds)
+            return
+        }
+        let mine = run
+        var done = false
+        let finish: (String?) -> Void = { [weak self] tidy in
+            guard let self, !done, mine == self.run, self.state == .writing else { return }
+            done = true
+            self.land(tidy.flatMap { $0.isEmpty ? nil : $0 } ?? text, said: said, seconds: seconds)
+        }
+        let patience = Self.tidyingTime(for: text)
+        Polisher.shared.tidy(text, terms: options.terms, within: patience) { tidy in
+            DispatchQueue.main.async { MainActor.assumeIsolated { finish(tidy) } }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience + 0.05) { finish(nil) }
+    }
+
+    /// The text is ready: it is typed and kept.
+    private func land(_ text: String, said: String, seconds: Double) {
         state = .idle
         heard = ""
         note = ""

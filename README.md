@@ -72,7 +72,15 @@ With **Spoken punctuation** on, these are typed as marks. They are English, and 
 - **literally comma** types the word "comma" and not the mark.
 - "A period of time" and "a dash of salt" stay words.
 
-With **Tidy what was heard** on, "um" and "uh" are left out, and capitals and spaces are put right. This is done by fixed rules. Nothing rewrites your sentences.
+With **Tidy what was heard** on, "um" and "uh" are left out, and capitals and spaces are put right. This is done by fixed rules, and they never rewrite a sentence.
+
+**Tidy with a model** goes further, and is off until you ask for it. Download Spokenly Cleanup 1 under **Models** in Settings (771 MB), and a small language model on this Mac goes over the text after the rules:
+
+- A word said twice is written once.
+- "Send it to John, no wait, to Maria" becomes "Send it to Maria".
+- Numbers said as words are written as digits.
+
+It knows English, German, Spanish, French, Chinese, Russian and Japanese. A model can get a sentence wrong, so History keeps what was heard: right-click a dictation and choose Copy What Was Heard. A few words alone, a dictation with a saved text in it, and a text the model is slow over are typed as the rules left them.
 
 ## Dictionary and snippets
 
@@ -164,12 +172,15 @@ DOTSPEAK_HOME="$(mktemp -d)" build/Dotspeak.app/Contents/MacOS/Dotspeak --self-t
 DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODEL_SOURCE="file://$PWD/models/" build/Dotspeak.app/Contents/MacOS/Dotspeak --self-test engines
 ```
 
+`--self-test cleanup` checks the model that tidies the same way, from `models/cleanup-1`.
+
 `Scripts/convert` holds what turned Transcribe 2 and Transcribe 2 Nano into Core ML files, and how to check the result against the original.
 
 ## Models
 
 - Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML files are by FluidInference.
 - Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0. Their Core ML files were made for Dotspeak and are kept in [dotspeak-models](https://github.com/ysrdevs/dotspeak-models).
+- Spokenly Cleanup 1 is by Spokenly, under Apache 2.0. It is a fine-tune of Qwen3-0.6B-Base by Alibaba Cloud. Its Core ML files are Spokenly's own, fetched from [their repository](https://huggingface.co/spokenly/cleanup-1-coreml).
 
 ## Licence
 

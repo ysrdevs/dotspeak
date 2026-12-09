@@ -16,12 +16,13 @@ enum LoginItem {
     /// never does.
     private(set) static var requests = 0
 
-    /// Debug: in a scratch home, DOTSPEAK_LOGIN=on or approval shows the switch as it looks in that state, for
+    /// Debug: in a scratch home, DOTSPEAK_LOGIN=on, off or approval shows the switch as it looks in that state, for
     /// a picture. Nothing is asked of macOS for it.
     private static let pretended: State? = {
         guard App.scratchHome != nil else { return nil }
         switch App.environment["DOTSPEAK_LOGIN"] {
         case "on": return .on
+        case "off": return .off
         case "approval": return .needsApproval
         default: return nil
         }

@@ -1072,9 +1072,13 @@ final class SettingsPane: FlippedView {
     let serve = DotSwitch(help: "Local server")
     let copy = MenuButton("Copy")
     let clock = QuietButton("Download")
+    let tidier = QuietButton("Download")
+    let polish = DotSwitch(help: "Tidy with a model")
     private var serveRow: SettingRow?
     private var copyRow: SettingRow?
     private var clockRow: SettingRow?
+    private var tidierRow: SettingRow?
+    private var polishRow: SettingRow?
     private var holdRow: SettingRow?
     private var engineRow: SettingRow?
     private var languageRow: SettingRow?
@@ -1221,16 +1225,28 @@ final class SettingsPane: FlippedView {
             modelButtons[model] = buttons
             lines.append(line)
         }
+        // And the one that writes nothing down: it tidies what the others wrote.
+        tidier.action = { [weak self] in self?.moveTidier() }
+        let tidierLine = SettingRow(CleanupFiles.title, control: tidier)
+        tidierRow = tidierLine
+        lines.append(tidierLine)
         add("Models", lines, side: 0)
 
         cleans.onChange = { [weak self] on in
             Preferences.shared.cleansUp = on
-            self?.refresh()
+            self?.usePolish()
         }
+        polish.onChange = { [weak self] on in
+            Preferences.shared.polishes = on
+            self?.usePolish()
+        }
+        let polishLine = SettingRow("Tidy with a model", control: polish)
+        polishRow = polishLine
         commands.onChange = { Preferences.shared.obeysCommands = $0 }
         spaces.onChange = { Preferences.shared.spacesBefore = $0 }
         add("Text", [
             SettingRow("Tidy what was heard", detail: "No “um”, capitals and spaces put right", control: cleans),
+            polishLine,
             SettingRow("Spoken punctuation", detail: "“comma”, “new line”, “scratch that”", control: commands),
             SettingRow("Space before the text", detail: "When the cursor sits right after a word", control: spaces),
         ], side: 0)
@@ -1430,6 +1446,43 @@ final class SettingsPane: FlippedView {
         return ("For the Transcribe models · \(WordFiles.size)", false, .download)
     }
 
+    /// What the row of the model that tidies says and offers. `share` is how far its download has come, if
+    /// one is running.
+    static func tidierWords(here: Bool, share: Double?, loading: Bool, used: Bool, problem: String?) -> (words: String, warns: Bool, move: ClockMove) {
+        let size = Extra.cleanup.size
+        if let share { return ("Downloading: \(Int((share * 100).rounded(.down))) % of \(size)", false, .stop) }
+        let languages = Words.count(Polish.languages.count, "language", "languages")
+        if here { return (loading ? "Getting ready…" : "\(languages) · \(used ? "in use" : "on this Mac")", false, .remove) }
+        if let problem { return (problem, true, .download) }
+        return ("Tidies what was heard · \(size)", false, .download)
+    }
+
+    /// What the line under "Tidy with a model" says, and whether it is a warning.
+    static func polishWords(here: Bool, language: String?) -> (words: String, warns: Bool) {
+        guard here else { return ("Needs \(CleanupFiles.title), under Models", false) }
+        if let language, language != Preferences.anyLanguage, !Polish.knows(language) { return ("Not for this language", true) }
+        return ("Takes out repeats and corrections", false)
+    }
+
+    /// Does what the button at the end of the tidying model's row says.
+    func moveTidier() {
+        let models = Models.shared
+        if models.isFetching(.cleanup) {
+            models.stop(.cleanup)
+        } else if models.has(.cleanup) {
+            models.remove(.cleanup)
+        } else {
+            models.fetch(.cleanup) { [weak self] _ in self?.refresh() }
+        }
+        refresh()
+    }
+
+    /// Loads the model that tidies when it has come into use, and lets it go when it has gone out of it.
+    func usePolish() {
+        if Polisher.wanted { Polisher.shared.prepare() } else { Polisher.shared.forget() }
+        refresh()
+    }
+
     /// Does what the button at the end of the word times row says.
     func moveClock() {
         let models = Models.shared
@@ -1530,6 +1583,19 @@ final class SettingsPane: FlippedView {
         cleans.isOn = preferences.cleansUp
         commands.isOn = preferences.obeysCommands
         commands.isEnabled = preferences.cleansUp
+        let tidies = models.has(.cleanup)
+        let tidying = Self.tidierWords(here: tidies, share: models.isFetching(.cleanup) ? models.extraProgress[.cleanup] ?? 0 : nil,
+                                       loading: Polisher.shared.isLoading, used: Polisher.wanted, problem: models.extraProblems[.cleanup])
+        tidierRow?.detail.stringValue = tidying.words
+        tidierRow?.detail.textColor = (tidying.warns ? Look.red : Look.secondary).ns()
+        tidierRow?.progress = models.isFetching(.cleanup) ? models.extraProgress[.cleanup] ?? 0 : nil
+        tidier.title = tidying.move.rawValue
+        tidier.isEnabled = tidies || models.isFetching(.cleanup) || models.canFetch(.cleanup)
+        let polished = Self.polishWords(here: tidies, language: preferences.language)
+        polish.isOn = tidies && preferences.polishes
+        polish.isEnabled = tidies && preferences.cleansUp
+        polishRow?.detail.stringValue = polished.words
+        polishRow?.detail.textColor = (polished.warns ? Look.red : Look.secondary).ns()
         spaces.isOn = preferences.spacesBefore
         keep.title = Self.keepWords(preferences.historyLimit)
         let count = History.shared.entries.count

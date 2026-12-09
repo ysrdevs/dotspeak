@@ -32,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Listener.warmUp(language: Preferences.shared.heardLanguage)
             // A model that was chosen is loaded too, so that the first dictation does not wait for it.
             Scribes.shared.prepare(Scribes.current(language: Preferences.shared.language))
+            // And so is the model that tidies, if one is in use.
+            if Polisher.wanted { Polisher.shared.prepare() }
         }
         // The door for other programs opens only if it was switched on in Settings.
         LocalServer.shared.apply()

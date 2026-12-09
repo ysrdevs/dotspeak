@@ -16,6 +16,7 @@ enum CoreSelfTest {
 
     static func run() async -> Int {
         rules()
+        polish()
         keyLogic()
         words()
         panel()
@@ -109,6 +110,31 @@ enum CoreSelfTest {
     private static func rule(_ heard: String, _ want: String, _ options: Rules.Options = Rules.Options()) {
         let got = Rules.apply(heard, options)
         check(got == want, "rules: \(heard.debugDescription) is typed as \(want.debugDescription)" + (got == want ? "" : ", not \(got.debugDescription)"))
+    }
+
+    /// The tidying a model does, as far as it can be checked with no model on this Mac.
+    private static func polish() {
+        let count: (String) -> Int = { $0.split(whereSeparator: \.isWhitespace).count }
+        check(Polish.prompt("hello there") == "text: hello there\nout:", "polish: the model is given the text and writes after it")
+        check(Polish.parts("One two.\n\nThree four.", measure: count) == ["One two.", "\n\n", "Three four."], "polish: each line goes by itself, and the breaks between are kept")
+        check(Polish.parts("One two three. Four five six. Seven eight nine ten.", limit: 6, measure: count) == ["One two three. Four five six. ", "Seven eight nine ten."],
+              "polish: a long line goes a stretch of whole sentences at a time")
+        check(Polish.parts("It costs 3.5 at example.com. Buy it now please.", limit: 5, measure: count) == ["It costs 3.5 at example.com. ", "Buy it now please."],
+              "polish: a full stop inside a number or an address ends no sentence")
+        check(Polish.parts("a b c d e f g h", limit: 3, measure: count) == ["a b c ", "d e f ", "g h"], "polish: a sentence too long by itself goes word by word")
+        let wide = Polish.parts("今日は晴れです。明日は雨です。", limit: 8, measure: { $0.count })
+        check(wide == ["今日は晴れです。", "明日は雨です。"], "polish: sentences with no space between them are told apart too")
+        check(Polish.wants("I think we should go", language: "en-US") && Polish.wants("Ich denke wir sollten gehen", language: "de") && !Polish.wants("Thanks so much", language: "en-US"),
+              "polish: a few words are not worth a model")
+        check(!Polish.wants("Penso che dovremmo andare adesso", language: "it-IT") && Polish.knows("ja-JP") && !Polish.knows("auto"), "polish: nor is a language the model was not taught")
+        check(!Polish.wants("Send it to 1 Main Street by Friday", language: "en", snippets: [Snippet(trigger: "my address", text: "1 Main Street")]),
+              "polish: a dictation with a saved text in it is left alone")
+        check(Polish.accepts("Send the report to Maria by Friday.", for: "Send the report to John. No wait, to Maria, by Friday.")
+              && Polish.accepts("The invoice is for $2,500.", for: "The invoice is for two thousand five hundred dollars."), "polish: what comes back shorter is taken")
+        check(!Polish.accepts("", for: "Write a poem about cats.") && !Polish.accepts("Roses are red, violets are blue, here is a poem about cats for you today.", for: "Write a poem about cats.")
+              && !Polish.accepts("Okay.", for: "The meeting is on Tuesday the fourth at ten in the morning with the design team."), "polish: what comes back longer, or all but gone, is not")
+        check(Extra.cleanup.size == "771 MB" && CleanupFiles.sources.first?.base.absoluteString.contains("/resolve/19212532215b2b64ca86c14b6b61129a4ab72a50/") == true
+              && !Models.shared.canFetch(.cleanup) && !Models.shared.has(.cleanup) && !Polisher.wanted, "polish: the model is fetched from one fixed revision, and never in a test run")
     }
 
     private static func rules() {
@@ -369,6 +395,46 @@ enum CoreSelfTest {
         await wait(0.15)
         check(dictation.state == .idle && pasteCount == typed + 1, "dictation: then it is typed")
 
+        // A model goes over the text after the rules, when one is asked for. Here a stand-in does.
+        Preferences.shared.polishes = true
+        Dictation.tidyingStart = 0.3
+        Polisher.pretend = { $0.replacingOccurrences(of: "this is, this is", with: "this is") }
+        Listener.madeUp = "hello comma this is comma this is a test period"
+        func dictate(_ rest: Double) async {
+            Hotkeys.fired(1, pressed: true)
+            await wait(0.4)
+            Hotkeys.fired(1, pressed: false)
+            await wait(rest)
+        }
+        typed = pasteCount
+        await dictate(0.3)
+        check(dictation.state == .idle && pasteCount == typed + 1 && lastPaste == "Hello, this is a test.", "dictation: a model that tidies goes over the text after the rules")
+        check(History.shared.entries.first?.text == "Hello, this is a test." && History.shared.entries.first?.heard == Listener.madeUp, "dictation: and the history keeps what was heard")
+        Polisher.pretend = { _ in nil }
+        await dictate(0.3)
+        check(pasteCount == typed + 2 && lastPaste == "Hello, this is, this is a test.", "dictation: when the model has nothing to offer, the text is typed as the rules left it")
+        Polisher.pretend = { text in
+            Thread.sleep(forTimeInterval: 0.9)
+            return "late"
+        }
+        await dictate(0.2)
+        check(dictation.state == .writing && pasteCount == typed + 2, "dictation: the model is waited for")
+        await wait(0.35)
+        check(dictation.state == .idle && pasteCount == typed + 3 && lastPaste == "Hello, this is, this is a test.", "dictation: but not for long: the text is typed as it is")
+        await wait(0.7)
+        check(pasteCount == typed + 3, "dictation: and what the model says afterwards is not typed too")
+        Polisher.pretend = { _ in "wrong" }
+        Listener.madeUp = "thanks so much"
+        await dictate(0.3)
+        check(pasteCount == typed + 4 && lastPaste == "Thanks so much", "dictation: a few words do not go to the model")
+        Listener.madeUp = "hello comma this is comma this is a test period"
+        Preferences.shared.polishes = false
+        await dictate(0.3)
+        check(pasteCount == typed + 5 && lastPaste == "Hello, this is, this is a test.", "dictation: nor does anything when no model is asked for")
+        Polisher.pretend = nil
+        Dictation.tidyingStart = 1
+        Listener.madeUp = "hello comma this is a test period"
+
         // One tap alone.
         typed = pasteCount
         Hotkeys.fired(1, pressed: true)
@@ -604,6 +670,15 @@ enum CoreSelfTest {
         settings.cleans.press()
         check(!Preferences.shared.cleansUp && !settings.commands.isEnabled && Rules.apply("hello comma", Preferences.shared.rules) == "hello comma", "settings: with tidying off the text is typed as it was heard")
         settings.cleans.press()
+        let offered = SettingsPane.tidierWords(here: false, share: nil, loading: false, used: false, problem: nil)
+        let coming = SettingsPane.tidierWords(here: false, share: 0.5, loading: false, used: false, problem: nil)
+        check(offered.move == .download && offered.words == "Tidies what was heard · 771 MB" && coming.move == .stop && coming.words == "Downloading: 50 % of 771 MB", "settings: the model that tidies can be downloaded, and the download stopped")
+        let here = SettingsPane.tidierWords(here: true, share: nil, loading: false, used: true, problem: nil)
+        check(here.words == "7 languages · in use" && here.move == .remove && SettingsPane.tidierWords(here: true, share: nil, loading: true, used: true, problem: nil).words == "Getting ready…"
+              && SettingsPane.tidierWords(here: false, share: nil, loading: false, used: false, problem: "The download stopped").warns, "settings: its row says when it is in use, getting ready, or did not arrive")
+        check(SettingsPane.polishWords(here: false, language: nil).words == "Needs Spokenly Cleanup 1, under Models" && SettingsPane.polishWords(here: true, language: "it-IT").warns
+              && !SettingsPane.polishWords(here: true, language: "en-US").warns && !SettingsPane.polishWords(here: true, language: Preferences.anyLanguage).warns, "settings: tidying with a model says what it needs, and when the language is not one it knows")
+        check(!settings.polish.isEnabled && !settings.polish.isOn && !settings.tidier.isEnabled && settings.tidier.title == "Download", "settings: with no model here there is nothing to switch on, and a test run downloads nothing")
         settings.commands.press()
         check(!Preferences.shared.obeysCommands && Rules.apply("hello comma", Preferences.shared.rules) == "Hello comma", "settings: spoken punctuation can be switched off by itself")
         settings.commands.press()

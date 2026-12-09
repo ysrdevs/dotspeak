@@ -110,3 +110,45 @@ enum WordFiles {
         return [ModelSource(first)] + (URL(string: Engine.mirror + publishedWith + "/").map { [ModelSource($0, flat: true)] } ?? [])
     }
 }
+
+/// Spokenly's Cleanup 1, a small language model that tidies dictated text, in the Core ML form Spokenly
+/// publishes, at one fixed revision. It is no part of writing down what was said, and is fetched only when
+/// asked for.
+enum CleanupFiles {
+    static let title = "Spokenly Cleanup 1"
+    static let folderName = "cleanup-1"
+    static let source: String? = "https://huggingface.co/spokenly/cleanup-1-coreml/resolve/19212532215b2b64ca86c14b6b61129a4ab72a50/"
+    static let files: [ModelFile] = [
+        ModelFile("CleanupNeuralEngine.mlmodelc/analytics/coremldata.bin", 243, "f8cbefb6bc0c5dd98be0def7bc051599ac59cd0432973c975cb45bfd91e1ec2a"),
+        ModelFile("CleanupNeuralEngine.mlmodelc/coremldata.bin", 1818, "3a04fbc91028655233134f21b07b9270397d1e11d4260fa345e6e7e05644995d"),
+        ModelFile("CleanupNeuralEngine.mlmodelc/metadata.json", 30157, "0368252c088c0b9e7c717ed4bb6f69b2193a9c103092a3ef3fed29b259df9334"),
+        ModelFile("CleanupNeuralEngine.mlmodelc/model.mil", 6204964, "453d88bf77513d28188eae1041de228f1c99e8e1812dd8f3c1e074d35e859a75"),
+        ModelFile("CleanupNeuralEngine.mlmodelc/weights/weight.bin", 753622016, "1f70a42c5773f4b873acf67ac887372a299cdff970abf7f15e82f62578b27b88"),
+        ModelFile("LICENSE", 11358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+        ModelFile("NOTICE", 550, "811a6a7343ca81683afde78fb76c891d07ca224bb24816703fcd6027e483753d"),
+        ModelFile("tokenizer.json", 11422650, "be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506"),
+    ]
+
+    /// Where it is fetched from, with the same debug switch as the models have.
+    static var sources: [ModelSource] {
+        if let override = App.environment["DOTSPEAK_MODEL_SOURCE"] {
+            return URL(string: override + folderName + "/").map { [ModelSource($0)] } ?? []
+        }
+        return source.flatMap { URL(string: $0) }.map { [ModelSource($0)] } ?? []
+    }
+}
+
+/// What is fetched apart from the models that write the words down, each in a folder of its own beside theirs.
+enum Extra: CaseIterable {
+    /// What times the words of the Transcribe models.
+    case words
+    /// The model that tidies what was written down.
+    case cleanup
+
+    var folderName: String { self == .words ? WordFiles.folderName : CleanupFiles.folderName }
+    var files: [ModelFile] { self == .words ? WordFiles.files : CleanupFiles.files }
+    var sources: [ModelSource] { self == .words ? WordFiles.sources : CleanupFiles.sources }
+    var bytes: Int64 { files.reduce(0) { $0 + $1.size } }
+    /// "771 MB"
+    var size: String { Words.megabytes(bytes) }
+}

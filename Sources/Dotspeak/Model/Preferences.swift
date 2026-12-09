@@ -220,6 +220,12 @@ final class Preferences {
         set { store.set(newValue, for: "obeysCommands") }
     }
 
+    /// Whether a model goes over the text after the rules have. It does so only once its files are here.
+    var polishes: Bool {
+        get { flag("polishes", false) }
+        set { store.set(newValue, for: "polishes") }
+    }
+
     /// Whether a space is put before the text when the cursor sits right after a word.
     var spacesBefore: Bool {
         get { flag("spacesBefore", true) }

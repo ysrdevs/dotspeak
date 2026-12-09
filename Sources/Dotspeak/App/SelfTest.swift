@@ -26,6 +26,7 @@ enum SelfTest {
         case "speech": return await SpeechSelfTest.run()
         case "engines": return await EngineSelfTest.run()
         case "serve": return await ServeSelfTest.run()
+        case "cleanup": return await CleanupSelfTest.run()
         default:
             print("no such check: \(name)")
             return 1

@@ -308,6 +308,29 @@ enum EngineSelfTest {
                     }
                 }
             }
+            // What times the words of the Transcribe models: every file but the big one from Hugging Face, and
+            // two from GitHub.
+            let wordsFirst = WordFiles.source.flatMap { URL(string: $0) }.map { ModelSource($0) }
+            check(wordsFirst?.base.host == "huggingface.co", "network: the word times come from Hugging Face first")
+            var timed = 0
+            for file in WordFiles.files where file.size < 1_000_000 {
+                guard let wordsFirst, let fetched = try? await Fetch.file(wordsFirst.address(of: file.path), progress: { _ in }) else { continue }
+                if Models.matches(fetched, file) { timed += 1 }
+                try? FileManager.default.removeItem(at: fetched)
+            }
+            check(timed == 4, "network: \(timed) of 4 small files of the word times come from Hugging Face as the app expects them")
+            if let base = URL(string: Engine.mirror + WordFiles.publishedWith + "/") {
+                let mirror = ModelSource(base, flat: true)
+                for file in WordFiles.files where file.path == "timing.json" || file.path == "Timing8.mlmodelc/model.mil" {
+                    do {
+                        let fetched = try await Fetch.file(mirror.address(of: file.path)) { _ in }
+                        check(Models.matches(fetched, file), "network: the word times' \(file.path) comes from GitHub as the app expects it")
+                        try? FileManager.default.removeItem(at: fetched)
+                    } catch {
+                        check(false, "network: the word times' \(file.path) comes from GitHub (\(error))")
+                    }
+                }
+            }
             do {
                 let file = try await Fetch.file(URL(string: Engine.parakeetSource + "no-such-file.bin")!) { _ in }
                 try? FileManager.default.removeItem(at: file)

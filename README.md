@@ -130,7 +130,7 @@ curl http://127.0.0.1:47824/v1/audio/transcriptions -H "Authorization: Bearer $T
 | `language` | Two letters, such as `en`. Left out, the model tells. |
 | `verbatim` | `true` keeps hesitations, where the model can |
 
-Parakeet times each word, to 80 ms. The Transcribe models give sentences with their times, and no words yet.
+Parakeet times each word, to 80 ms. The Transcribe models give sentences with their times, and each word as well, to 80 ms, once **Word times** in Settings has downloaded what that takes (160 MB, one download for both).
 
 And MCP at `/mcp`, for agents, with two tools: `transcribe` and `list_models`. `transcribe` takes a file's path, and can write its result to a file so that a long recording does not fill the conversation.
 

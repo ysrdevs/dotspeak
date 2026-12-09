@@ -82,8 +82,9 @@ extension Engine {
 enum WordFiles {
     /// The folder they are kept in, beside the models' own.
     static let folderName = "transcribe2-words"
-    /// Where they are fetched from. Nil when there is nowhere yet.
-    static let source: String? = nil
+    /// Where they are fetched from: the Nano model's repository, at the revision they were added in. Nil when
+    /// there is nowhere.
+    static let source: String? = "https://huggingface.co/ysrdevs/cohere-transcribe-2.0-nano-coreml/resolve/2d0db9d13823c480db586af5573563d920684fb7/"
     /// The folder of the model they are published with.
     static let publishedWith = "transcribe2-nano"
     static let files: [ModelFile] = [

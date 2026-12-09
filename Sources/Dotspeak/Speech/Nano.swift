@@ -8,7 +8,15 @@ import Foundation
 /// text a piece of a word at a time, each piece chosen in the light of those before it.
 final class Nano: Scribe {
     /// The reader is quickest on the graphics processor. The writer, with its 8-bit weights, is not.
-    static let fastest = MLComputeUnits.cpuAndGPU
+    /// Debug: DOTSPEAK_UNITS=cpu, gpu, chip or all picks where the model reads the sound.
+    static let fastest: MLComputeUnits = {
+        switch App.environment["DOTSPEAK_UNITS"] {
+        case "cpu": return .cpuOnly
+        case "chip": return .cpuAndNeuralEngine
+        case "all": return .all
+        default: return .cpuAndGPU
+        }
+    }()
     /// Thirty-five seconds: what the models take at once.
     static let window = 560_000
     /// Anything shorter than this is not a word, and the model would make one up.

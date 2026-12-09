@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 extension Notification.Name {
     /// Posted when a dictation starts, hears something, or ends.
@@ -35,6 +36,12 @@ final class Dictation {
     private(set) var heard = ""
     /// How things stand, when there is something to say: "Fetching English from Apple".
     private(set) var note = ""
+    /// The microphone has started and this dictation is being heard. A Bluetooth microphone takes a moment
+    /// to start, and the panel says so by staying unlit until it has.
+    private(set) var hearing = false
+    /// When the key last went down, and how long after it the microphone was heard. For the log and for checks.
+    private var pressed = Date()
+    private(set) var lastStart: TimeInterval = 0
     private(set) var message: Message?
     private(set) var began = Date()
     /// How loud the voice is, as it comes in. The panel draws it.
@@ -68,6 +75,8 @@ final class Dictation {
     /// How long a word stays on the panel after a dictation.
     static var linger: TimeInterval = 1.5
 
+    private static let log = Logger(subsystem: "com.ysr.dotspeak", category: "microphone")
+
     private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
     var isListening: Bool { state == .listening || state == .locked }
     var elapsed: TimeInterval { Date().timeIntervalSince(began) }
@@ -96,6 +105,15 @@ final class Dictation {
         listener.onProblem = { [weak self] words in
             MainActor.assumeIsolated { self?.fail(words) }
         }
+        listener.onFirstSound = { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.isListening, !self.hearing else { return }
+                self.hearing = true
+                self.lastStart = Date().timeIntervalSince(self.pressed)
+                Self.log.notice("The microphone was heard \(Int((self.lastStart * 1000).rounded()), privacy: .public) ms after the key, \(Int((Date().timeIntervalSince(self.began) * 1000).rounded()), privacy: .public) ms after it was opened")
+                self.changed()
+            }
+        }
     }
 
     /// Joins the keys to the dictation. The checks run with the same wiring.
@@ -113,6 +131,7 @@ final class Dictation {
 
     /// The dictation key went down. `held` is the fn or modifier key, which waits a moment before it counts.
     func down(held: Bool) {
+        if state == .idle { pressed = Date() }
         act(logic.down(at: now), settle: held)
     }
 
@@ -227,10 +246,14 @@ final class Dictation {
             MainWindow.shared.show(.welcome)
             return
         }
+        MicTest.shared.stop()
         run += 1
         begun += 1
         heard = ""
         note = ""
+        hearing = false
+        // Begun from the menu, no key went down.
+        if Date().timeIntervalSince(pressed) > 1 { pressed = Date() }
         message = nil
         shownSecond = -1
         target = NSWorkspace.shared.frontmostApplication
@@ -248,6 +271,8 @@ final class Dictation {
         startTicking()
         let preferences = Preferences.shared
         engine = Scribes.current(language: preferences.language)
+        // Models that were let go are loaded while the first words are said. The microphone does not wait.
+        Rest.wake()
         listener.begin(language: preferences.heardLanguage, tells: preferences.tellsLanguage, microphone: preferences.microphone, terms: preferences.terms.map(\.write), engine: engine, tidy: preferences.cleansUp)
         changed()
     }
@@ -297,10 +322,11 @@ final class Dictation {
             change(selected, as: text, said: said, seconds: seconds)
             return
         }
-        // A model goes over the text when one is asked for, loaded, and knows the language. One that is
-        // still loading, or slow, does not hold the words back.
+        // A model goes over the text when one is asked for, loaded, and knows the language. One that was
+        // let go is loading since the key went down, and is waited for as long as a slow one would be: no
+        // model holds the words back for longer than that.
         // It is told where the text goes: the app, and the end of the sentence the text carries on.
-        let ready = Polisher.wanted && Polisher.shared.isReady && !text.isEmpty
+        let ready = Polisher.wanted && (Polisher.shared.isReady || Polisher.shared.isLoading) && !text.isEmpty
         let hint = ready ? Polish.hint(Preferences.shared.tone, in: place()) : Polish.Hint()
         guard ready, Polish.wants(text, language: options.language, snippets: options.snippets, hint: hint) else {
             land(text, said: said, seconds: seconds)
@@ -401,6 +427,8 @@ final class Dictation {
 
     private func fail(_ words: String) {
         guard state != .idle else { return }
+        // A Mac with no microphone of its own, and none connected.
+        let none = words == Microphone.noneFound
         run += 1
         logic.reset()
         stopTicking()
@@ -409,7 +437,7 @@ final class Dictation {
         heard = ""
         note = ""
         editing = nil
-        say("STOPPED", words, good: false)
+        say(none ? "NO MICROPHONE" : "STOPPED", none ? "Connect one to dictate" : words, good: false)
     }
 
     /// The app the last dictation was typed in, for putting it right there.

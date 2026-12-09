@@ -71,12 +71,14 @@ enum Demo {
         switch scene {
         case "dictionary": pane = .dictionary
         case "snippets": pane = .snippets
-        case "settings": pane = .settings
+        case "settings", "settings-test": pane = .settings
         case "welcome", "welcome-access", "welcome-models", "welcome-try": pane = .welcome
         default: pane = .history
         }
         if scene == "welcome-models" { pretendModels() }
         MainWindow.shared.show(pane)
+        // The microphone test while it runs, with a made-up voice.
+        if scene == "settings-test" { MicTest.shared.begin() }
         if scene == "welcome-access" { MainWindow.shared.root.welcome.go(to: .access, moving: false) }
         if scene == "welcome-models" { MainWindow.shared.root.welcome.go(to: .models, moving: false) }
         if scene == "welcome-try" { MainWindow.shared.root.welcome.go(to: .practice, moving: false) }
@@ -86,6 +88,7 @@ enum Demo {
     /// The models as a picture shows them: one in use, one on its way, one not asked for.
     static func pretendModels() {
         WelcomePane.pretended = [.nano: .here(inUse: true), .transcribe: .fetching(0.43), .parakeet: .absent(canFetch: true, problem: nil)]
+        WelcomePane.pretendedTidier = .absent(canFetch: true, problem: nil)
     }
 
     private static func hud() -> NSView {

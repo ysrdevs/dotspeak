@@ -17,6 +17,8 @@ final class Listener: @unchecked Sendable {
     var onNote: ((String) -> Void)?
     /// Something went wrong, in a few words, on the main thread. The dictation is over.
     var onProblem: ((String) -> Void)?
+    /// The microphone has started: the first sound of this dictation has come from it.
+    var onFirstSound: (() -> Void)?
 
     nonisolated(unsafe) static var real = App.scratchHome == nil
     /// Debug: what a made-up dictation hears.
@@ -57,14 +59,14 @@ final class Listener: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.ysr.dotspeak.listener", qos: .userInitiated)
-    private let engine = AVAudioEngine()
-    private var tapped = false
+    private let microphone = Microphone()
     private var rate: Double = 0
     /// Sound that came in before the speech recognition was ready for it. Nothing said is lost while it warms up.
     private var waiting: [AVAudioPCMBuffer] = []
     private var feed: ((AVAudioPCMBuffer) -> Void)?
     private var close: ((@escaping () -> Void) -> Void)?
     private var ended = false
+    private var hears = false
     /// The speech recognition is being got ready and has not taken any sound yet.
     private var starting = false
     private var whenReady: (() -> Void)?
@@ -109,6 +111,7 @@ final class Listener: @unchecked Sendable {
 
     private func reset(language: String?, tells: Bool = false, engine: Engine, tidy: Bool) {
         ended = false
+        hears = false
         finals = ""
         passing = ""
         waiting = []
@@ -248,43 +251,27 @@ final class Listener: @unchecked Sendable {
     // MARK: The microphone
 
     private func openMicrophone(_ uid: String?) -> Bool {
-        let input = engine.inputNode
-        if let device = Mics.device(for: uid), let unit = input.audioUnit {
-            var id = device
-            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
-        }
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else {
-            main { self.onProblem?("No microphone found") }
-            return false
-        }
-        rate = format.sampleRate
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+        let opening = microphone.open(uid) { [weak self] buffer in
             guard let self, let mono = Self.mono(buffer) else { return }
             let level = Self.level(mono)
             self.queue.async { self.take(mono, level: level) }
         }
-        tapped = true
-        do {
-            engine.prepare()
-            try engine.start()
+        switch opening {
+        case .opened(let rate):
+            self.rate = rate
             return true
-        } catch {
-            closeMicrophone()
-            main { self.onProblem?("The microphone would not start") }
-            return false
+        case .missing: main { self.onProblem?(Microphone.noneFound) }
+        case .refused: main { self.onProblem?(Microphone.wouldNotStart) }
         }
+        return false
     }
 
     private func closeMicrophone() {
-        guard tapped else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        tapped = false
+        microphone.close()
     }
 
     /// A piece of sound as one channel of plain numbers, in a buffer of its own.
-    private static func mono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    static func mono(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
         let frames = Int(buffer.frameLength)
         guard frames > 0, let from = buffer.floatChannelData,
               let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: buffer.format.sampleRate, channels: 1, interleaved: false),
@@ -321,6 +308,10 @@ final class Listener: @unchecked Sendable {
 
     private func take(_ piece: AVAudioPCMBuffer, level: Float) {
         guard !ended else { return }
+        if !hears {
+            hears = true
+            main { self.onFirstSound?() }
+        }
         if scribe != .mac { keep(piece, level: level) }
         if let feed { feed(piece) } else if starting, waiting.count < 4000 { waiting.append(piece) }
         let now = Date()
@@ -528,6 +519,7 @@ final class Listener: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             beat += 1
+            if beat == 1 { self.onFirstSound?() }
             self.onLevel?(0.35 + 0.3 * Float(abs(sin(Double(beat) * 0.9))))
             if beat % 3 == 0, shown < words.count {
                 shown += 1

@@ -39,7 +39,7 @@ The text goes in by paste. Whatever was on the clipboard is put back a moment la
 
 The first time it opens, Dotspeak shows the three models with a Download button each, and recommends Transcribe 2 Nano: the smallest and the fastest. You can go on without one. The last page is a field to try a dictation in. **Introduction** in Settings shows it all again.
 
-![The introduction's models page: the three models, one in use, one downloading and one not yet downloaded](docs/models.png)
+![The introduction's models page: the three models, one in use, one downloading and one not yet downloaded, and under them the model that tidies](docs/models.png)
 
 In Settings, **Models** has a Download button for each too, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
 
@@ -48,6 +48,8 @@ In Settings, **Models** has a Download button for each too, and **Written down b
 A model writes while you speak. The words panel shows the model's own words, and when you let go after a sentence the text is already there. A dictation longer than the model takes at once, 35 seconds for the Transcribe models and 15 for Parakeet, is written a part at a time while you go on, so letting go never waits for more than the last part. While a model is still loading, macOS's words are shown. If the model fails, they are typed.
 
 Transcribe 2 is the large model Nano is the small one of: slower, though still about a second for half a minute of speech on a recent Mac, and it wants about 3 GB of memory.
+
+A model is in memory while you use it and for five minutes after the last dictation. Then it is let go, and loaded again when the key goes down. The microphone does not wait for it: what you say meanwhile is kept and written when the model is there, so nothing is lost, and the first words show about half a second later than usual with Nano and about two seconds later with Transcribe 2. **Keep in memory** in Settings sets how long, or Always.
 
 ## Things you can say
 
@@ -75,7 +77,7 @@ With **Spoken punctuation** on, these are typed as marks. They are English, and 
 
 With **Tidy what was heard** on, "um" and "uh" are left out, and capitals and spaces are put right. This is done by fixed rules, and they never rewrite a sentence.
 
-**Tidy with a model** goes further, and is off until you ask for it. Download Spokenly Cleanup 1 under **Models** in Settings (771 MB), and a small language model on this Mac goes over the text after the rules:
+**Tidy with a model** goes further, and is off until you ask for it. Download Spokenly Cleanup 1 in the introduction or under **Models** in Settings (771 MB), and a small language model on this Mac goes over the text after the rules:
 
 - A word said twice is written once.
 - "Send it to John, no wait, to Maria" becomes "Send it to Maria".
@@ -162,6 +164,7 @@ In a password field the text is copied and not typed.
 - Dotspeak watches for its keys. It does not read what you type.
 - With Tidy with a model on, Dotspeak reads the name of the app in front, the site when it is a browser, and up to 160 characters before the cursor, to choose the tone and to carry a sentence on. With Speak to edit on, it reads the selected text. Both are used for that one dictation on this Mac and kept nowhere, and a password field is never read.
 - The microphone is open only while Dotspeak is listening, and the pill shows when it is.
+- A Bluetooth microphone, AirPods for one, takes about half a second to start, and what is said before it has is not heard by any app. The pill is unlit until the microphone is on. **Microphone test** in Settings shows how soon yours starts and what it hears; nothing of a test is kept.
 - The local server is off unless you switch it on, and then answers this Mac alone.
 - Once a day Dotspeak asks GitHub which version is newest. That can be switched off. Apart from a model you ask for, it uses the network for nothing else.
 
@@ -218,6 +221,24 @@ DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODELS="$HOME/Library/Application Support/
 Nothing is played and no microphone is used. Give it a folder after `--bench` to measure recordings of your own: every sound file in it with a `.txt` of the same name beside it is written down and compared with that text. `--out file.md` keeps the tables.
 
 A dictation spoken at the pace of speech for 21 seconds, with the key let go just after the last word, had its text 0.01 s later with Parakeet and Nano and 0.20 s later with Transcribe 2, where writing it all at the end takes 0.16 s, 0.26 s and 0.53 s. `--self-test engines` measures that.
+
+### Memory
+
+Measured on the same Mac with Tidy with a model on: 25 seconds spoken at the pace of speech, twice, then left alone. The figures are what the models add to the app's own memory, which is what Activity Monitor shows.
+
+| | Loaded, nothing said | While dictating | Let go |
+| --- | --- | --- | --- |
+| Parakeet | 80 MB | 190 MB | 0 MB |
+| Transcribe 2 Nano | 240 MB | 800 MB | 70 MB |
+| Transcribe 2 | 280 MB | 1.1 GB | 170 MB |
+
+Activity Monitor does not count what a model keeps on the Neural Engine: 0.7 GB for the model that tidies and 0.6 GB for Parakeet, for as long as they are loaded. Let go, that is given back too. Without the model that tidies, Nano adds 170 MB loaded and 730 MB while dictating.
+
+```bash
+DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODELS="$HOME/Library/Application Support/Dotspeak/Models" build/Dotspeak.app/Contents/MacOS/Dotspeak --bench --memory --model nano --rest
+```
+
+`--model` is `parakeet`, `nano` or `transcribe`, and `--no-tidy` leaves the model that tidies out. `--rest` lets the models go and then begins a dictation with nothing in memory, to show how long the first words take and that the text is the same.
 
 ## Models
 

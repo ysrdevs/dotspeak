@@ -1048,6 +1048,31 @@ final class ModelButtons: FlippedView {
     }
 }
 
+/// The end of the microphone test's row: the dots that show what is heard while it runs, and its button.
+final class MicTestControl: FlippedView {
+    let meter = MeterView()
+    let button = QuietButton("Test")
+
+    override init(frame: CGRect) {
+        super.init(frame: CGRect(x: 0, y: 0, width: 80, height: QuietButton.height))
+        addSubview(meter)
+        addSubview(button)
+        show(running: false)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(running: Bool) {
+        meter.isHidden = !running
+        if !running { meter.rest() }
+        button.title = running ? "Stop" : "Test"
+        let lead = running ? meter.size.width + 12 : 0
+        setFrameSize(CGSize(width: lead + button.fitting, height: QuietButton.height))
+        meter.frame = CGRect(origin: CGPoint(x: 0, y: ((QuietButton.height - meter.size.height) / 2).rounded()), size: meter.size)
+        button.frame = CGRect(x: lead, y: 0, width: button.fitting, height: QuietButton.height)
+    }
+}
+
 /// Everything that can be chosen, in cards.
 @MainActor
 final class SettingsPane: FlippedView {
@@ -1082,6 +1107,11 @@ final class SettingsPane: FlippedView {
     let copy = MenuButton("Copy")
     let clock = QuietButton("Download")
     let tidier = QuietButton("Download")
+    let rests = MenuButton("5 minutes")
+    private var restsRow: SettingRow?
+    private var microphoneRow: SettingRow?
+    let micTest = MicTestControl()
+    private var micTestRow: SettingRow?
     let polish = DotSwitch(help: "Tidy with a model")
     let tone = MenuButton("By App")
     private var toneRow: SettingRow?
@@ -1194,11 +1224,13 @@ final class SettingsPane: FlippedView {
         microphone.action = { [weak self] button in
             let chosen = Preferences.shared.microphone
             var items: [NSMenuItem] = [ActionItem(Mics.title(for: nil), checked: chosen == nil) {
+                MicTest.shared.stop()
                 Preferences.shared.microphone = nil
                 self?.refresh()
             }, .separator()]
             items += Mics.all().map { mic in
                 ActionItem(mic.name, checked: chosen == mic.uid) {
+                    MicTest.shared.stop()
                     Preferences.shared.microphone = mic.uid
                     self?.refresh()
                 }
@@ -1212,11 +1244,19 @@ final class SettingsPane: FlippedView {
         let engineLine = SettingRow("Written down by", control: engine)
         engineRow = engineLine
         let languageLine = SettingRow("Language", detail: "Written down on this Mac", control: language)
+        let microphoneLine = SettingRow("Microphone", control: microphone)
+        microphoneRow = microphoneLine
         languageRow = languageLine
+        let micTestLine = SettingRow("Microphone test", detail: MicTest.words(.idle), control: micTest)
+        micTestRow = micTestLine
+        micTest.button.action = { MicTest.shared.toggle() }
+        MicTest.shared.onChange = { [weak self] in self?.showMicTest() }
+        MicTest.shared.onLevel = { [weak self] level in self?.micTest.meter.push(level) }
         add("Speech", [
             engineLine,
             languageLine,
-            SettingRow("Microphone", control: microphone),
+            microphoneLine,
+            micTestLine,
         ], side: 0)
 
         // The models, each with what can be done about it: got, used, stopped, removed.
@@ -1235,6 +1275,20 @@ final class SettingsPane: FlippedView {
         let tidierLine = SettingRow(CleanupFiles.title, control: tidier)
         tidierRow = tidierLine
         lines.append(tidierLine)
+        // How long they stay in memory when nothing is dictated.
+        rests.action = { [weak self] button in
+            Make.popUp(Rest.choices.map { seconds in
+                ActionItem(Rest.words(seconds), checked: Preferences.shared.restsAfter == seconds) {
+                    Preferences.shared.restsAfter = seconds
+                    // Let go already, they are loaded again when they are to stay.
+                    if seconds == 0 { Rest.wake() } else { Rest.used() }
+                    self?.refresh()
+                }
+            }, under: button)
+        }
+        let restsLine = SettingRow("Keep in memory", detail: Rest.detail(Preferences.shared.restsAfter), control: rests)
+        restsRow = restsLine
+        lines.append(restsLine)
         add("Models", lines, side: 0)
 
         cleans.onChange = { [weak self] on in
@@ -1515,6 +1569,7 @@ final class SettingsPane: FlippedView {
     /// Loads the model that tidies when it has come into use, and lets it go when it has gone out of it.
     func usePolish() {
         if Polisher.wanted { Polisher.shared.prepare() } else { Polisher.shared.forget() }
+        Rest.used()
         refresh()
     }
 
@@ -1593,7 +1648,22 @@ final class SettingsPane: FlippedView {
         if MicPermission.state == .granted { Listener.warmUp(language: Preferences.shared.heardLanguage) }
         // A model that does not know the Mac's language can still be the one that tells.
         Scribes.shared.prepare(Scribes.current(language: id))
+        Rest.used()
         refresh()
+    }
+
+    /// The microphone test as it stands: its words, and the dots while it runs.
+    private func showMicTest() {
+        let test = MicTest.shared
+        micTestRow?.detail.stringValue = MicTest.words(test.state)
+        micTest.show(running: test.isRunning)
+        micTestRow?.needsLayout = true
+    }
+
+    /// Another pane is shown: nothing goes on listening behind it.
+    override func viewDidHide() {
+        super.viewDidHide()
+        MicTest.shared.stop()
     }
 
     func refresh() {
@@ -1643,6 +1713,8 @@ final class SettingsPane: FlippedView {
         languageRow?.detail.stringValue = tells.words
         languageRow?.detail.textColor = (tells.warns ? Look.red : Look.secondary).ns()
         microphone.title = Mics.title(for: preferences.microphone)
+        showMicTest()
+        microphoneRow?.detail.stringValue = Mics.words(wireless: Mics.isWireless(preferences.microphone))
         cleans.isOn = preferences.cleansUp
         commands.isOn = preferences.obeysCommands
         commands.isEnabled = preferences.cleansUp
@@ -1654,6 +1726,9 @@ final class SettingsPane: FlippedView {
         tidierRow?.progress = models.isFetching(.cleanup) ? models.extraProgress[.cleanup] ?? 0 : nil
         tidier.title = tidying.move.rawValue
         tidier.isEnabled = tidies || models.isFetching(.cleanup) || models.canFetch(.cleanup)
+        rests.title = Rest.words(preferences.restsAfter)
+        restsRow?.detail.stringValue = Rest.detail(preferences.restsAfter)
+        restsRow?.isHidden = !tidies && !Engine.allCases.contains { $0 != .mac && models.has($0) }
         let polished = Self.polishWords(here: tidies, language: preferences.language)
         polish.isOn = tidies && preferences.polishes
         polish.isEnabled = tidies && preferences.cleansUp

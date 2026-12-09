@@ -116,14 +116,22 @@ enum Desk {
             return .failure(Refusal(status: 400, code: "unreadable",
                                     message: "Dotspeak could not read sound from this file. It reads what macOS reads: m4a, mp3, wav, aiff, caf, flac, mp4 and mov."))
         }
+        await MainActor.run { Rest.hold() }
         do {
             let transcript = try await Transcriber.write(samples, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, stopped: gone)
-            await MainActor.run { LocalServer.shared.restLater() }
+            await MainActor.run {
+                Rest.release()
+                LocalServer.shared.restLater()
+            }
             return .success(transcript)
         } catch TranscriptProblem.stopped {
-            await MainActor.run { LocalServer.shared.restLater() }
+            await MainActor.run {
+                Rest.release()
+                LocalServer.shared.restLater()
+            }
             return .failure(Refusal(status: 499, code: "stopped", message: "Whoever asked went away."))
         } catch {
+            await MainActor.run { Rest.release() }
             return .failure(Refusal(status: 503, code: "model_failed", message: "\(engine.title) could not be loaded."))
         }
     }

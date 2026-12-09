@@ -268,6 +268,12 @@ final class Preferences {
     static let historyChoices = [0, 50, 200, 1000]
 
     /// How many dictations the history keeps. None keeps nothing at all.
+    /// How long the models stay in memory after the last dictation, in seconds. 0 is always.
+    var restsAfter: Int {
+        get { overrides["restsAfter"].flatMap(Int.init) ?? (store.object("restsAfter") as? Int ?? 300) }
+        set { store.set(newValue, for: "restsAfter") }
+    }
+
     var historyLimit: Int {
         get { overrides["historyLimit"].flatMap(Int.init) ?? (store.object("historyLimit") as? Int ?? 200) }
         set { store.set(newValue, for: "historyLimit") }

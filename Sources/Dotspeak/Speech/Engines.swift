@@ -375,6 +375,7 @@ final class Models: NSObject {
             if arrived, extra == .cleanup {
                 Preferences.shared.polishes = true
                 if Polisher.wanted { Polisher.shared.prepare() }
+                Rest.used()
             }
             self.told()
             done(arrived)
@@ -418,6 +419,7 @@ final class Models: NSObject {
             Preferences.shared.engine = engine
             Preferences.shared.settleLanguage()
             if engine == .mac { Scribes.shared.forget() } else { Scribes.shared.prepare(engine) }
+            Rest.used()
             done()
         } else {
             fetch(engine) { arrived in
@@ -425,6 +427,7 @@ final class Models: NSObject {
                     Preferences.shared.engine = engine
                     Preferences.shared.settleLanguage()
                     Scribes.shared.prepare(engine)
+                    Rest.used()
                 }
                 done()
             }

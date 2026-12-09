@@ -30,10 +30,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // listened to and nothing is fetched for it.
         if Preferences.shared.welcomed {
             Listener.warmUp(language: Preferences.shared.heardLanguage)
-            // A model that was chosen is loaded too, so that the first dictation does not wait for it.
-            Scribes.shared.prepare(Scribes.current(language: Preferences.shared.language))
-            // And so is the model that tidies, if one is in use.
-            if Polisher.wanted { Polisher.shared.prepare() }
+            // A model that was chosen is loaded too, and the one that tidies if one is in use, so that the
+            // first dictation does not wait for them. Opened at login, nobody is about to dictate: unless
+            // they are to stay in memory always, they are loaded when the key first goes down.
+            if !atLogin || Preferences.shared.restsAfter == 0 { Rest.wake() }
             if Preferences.shared.editsBySpeech { Editor.warm() }
         }
         // The door for other programs opens only if it was switched on in Settings.

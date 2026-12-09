@@ -113,6 +113,7 @@ enum BenchTool {
 
     static func run() async -> Int {
         let arguments = CommandLine.arguments
+        if arguments.contains("--memory") { return await MemoryTool.run() }
         let at = arguments.firstIndex(of: "--bench") ?? 0
         let folder = arguments.indices.contains(at + 1) && !arguments[at + 1].hasPrefix("--") ? URL(fileURLWithPath: arguments[at + 1], isDirectory: true) : nil
         let out = arguments.firstIndex(of: "--out").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }

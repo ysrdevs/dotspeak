@@ -246,6 +246,37 @@ enum EngineSelfTest {
             check(kept(atOnce ?? "-", in: written ?? "") >= 0.95 && kept(written ?? "-", in: atOnce ?? "") >= 0.95, "\(name): written along, the text is what it is written at once")
             check(waited < max(0.25, once * 2 + 0.1), "\(name): and it is there no later than it would be written at the end")
 
+            // Left alone for a while the model leaves memory. A dictation begun then loses nothing: the sound
+            // is kept from the first moment, and written when the model is back.
+            Rest.pace = 0.2
+            Rest.used()
+            let leaving = Date()
+            while Scribes.shared.loaded != nil, Date().timeIntervalSince(leaving) < 10 { try? await Task.sleep(nanoseconds: 20_000_000) }
+            check(Rest.resting && Scribes.shared.loaded == nil, "\(name): nothing dictated for a while, it leaves memory")
+            Rest.pace = nil
+            Listener.real = true
+            Listener.showsWords = false
+            let woken = Listener()
+            Rest.wake()
+            woken.begin(rate: 16000, language: "en-US", terms: [], engine: engine)
+            var fed = 0
+            let waking = Date()
+            while fed < spoken.count {
+                let end = min(fed + 800, spoken.count)
+                woken.give(Array(spoken[fed..<end]), rate: 16000)
+                fed = end
+                // Four times the pace of speech: the check is of what is kept, not of when.
+                let due = waking.addingTimeInterval(Double(fed) / 64000)
+                if due > Date() { try? await Task.sleep(nanoseconds: UInt64(due.timeIntervalSinceNow * 1_000_000_000)) }
+            }
+            let released = Date()
+            var whole2: String?
+            woken.end { whole2 = $0 }
+            while whole2 == nil, Date().timeIntervalSince(released) < 60 { try? await Task.sleep(nanoseconds: 5_000_000) }
+            Listener.real = false
+            Listener.showsWords = true
+            check(whole2 == atOnce && !Rest.resting && Scribes.shared.loaded == engine, "\(name): a dictation begun the moment the key goes down is written whole, from its first word")
+
             if engine.wantsWordFiles, Models.shared.canFetchWordFiles {
                 // What times its words is fetched apart from it, and only when asked for.
                 check(!engine.timesWords && !Models.shared.hasWordFiles, "\(name): it times no words until the files for that are fetched")

@@ -237,6 +237,8 @@ final class LocalServer {
         rest?.cancel()
         let item = DispatchWorkItem {
             MainActor.assumeIsolated {
+                // Let go meanwhile, they are loaded when the key goes down.
+                guard !Rest.resting else { return }
                 let own = Scribes.current(language: Preferences.shared.language)
                 guard let loaded = Scribes.shared.loaded, loaded != own else { return }
                 if own == .mac { Scribes.shared.forget() } else { Scribes.shared.prepare(own) }

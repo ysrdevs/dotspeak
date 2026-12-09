@@ -1,4 +1,6 @@
 import AppKit
+import AVFoundation
+import Caught
 
 /// Checks of everything but the updates: the rules, the key, a whole made-up dictation, the clipboard, the
 /// history and the window's pages. Nothing here opens the microphone, watches a key, presses one, touches the
@@ -30,6 +32,7 @@ enum CoreSelfTest {
             pasteCount = 0
         }
         await clipboard()
+        await resting()
         await dictation()
         await fixing()
         await editing()
@@ -320,6 +323,91 @@ enum CoreSelfTest {
     }
 
     // MARK: The clipboard
+
+    /// The models leave memory when nothing is dictated for a while.
+    private static func resting() async {
+        // How long the models stay in memory.
+        check(Preferences.shared.restsAfter == 300 && Rest.choices == [60, 300, 1800, 0], "rest: models stay five minutes after the last dictation unless told otherwise")
+        check(Rest.choices.map(Rest.words) == ["1 minute", "5 minutes", "30 minutes", "Always"] && Rest.detail(300) == "After the last dictation" && Rest.detail(0) == "The models stay loaded",
+              "rest: Settings says each choice in a word or two")
+        Rest.pace = 0.05
+        Rest.used()
+        let fresh = Rest.resting
+        await wait(0.25)
+        let rested = Rest.resting
+        Rest.wake()
+        check(!fresh && rested && !Rest.resting, "rest: left alone that long the models are let go, and the key going down has them back")
+        Rest.hold()
+        await wait(0.25)
+        let held = Rest.resting
+        Rest.release()
+        await wait(0.25)
+        check(!held && Rest.resting, "rest: not while another program's recording is being written, and after it")
+        Rest.pace = 0
+        Rest.used()
+        await wait(0.15)
+        check(!Rest.resting, "rest: told to stay always, they stay")
+        Rest.pace = nil
+        Rest.used()
+
+        // The microphone takes a moment to start, a Bluetooth one longest. Until it has, the dictation is not heard.
+        let dictation = Dictation.shared
+        dictation.toggle()
+        let before = dictation.hearing
+        await wait(0.2)
+        let after = dictation.hearing
+        dictation.escape()
+        await wait(0.1)
+        check(!before && after && dictation.lastStart > 0, "microphone: a dictation is heard from the microphone's first sound, not from the key")
+        // What the sound system raises when it will not have a tap is caught, and the app goes on. No microphone
+        // is opened for this: the tap is on a mixer that plays nothing.
+        let mixer = AVAudioMixerNode()
+        let sound = AVAudioEngine()
+        sound.attach(mixer)
+        let first = caught { mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { _, _ in } }
+        let second = caught { mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { _, _ in } }
+        _ = caught { mixer.removeTap(onBus: 0) }
+        check(first == nil && second != nil, "microphone: a tap the sound system refuses is caught, and the app goes on")
+        check(caught { } == nil && caught { NSException(name: .invalidArgumentException, reason: "refused").raise() }?.reason == "refused", "microphone: what was raised is handed back, and nothing when all went well")
+        // The test in Settings: how soon the microphone starts, and what comes from it.
+        let test = MicTest.shared
+        check(test.state == .idle && MicTest.words(.idle) == "What it hears, and how soon" && MicTest.words(.starting) == "The microphone is starting"
+              && MicTest.words(.hearing(after: 0.62)) == "Started in 0.6 s. Say something" && MicTest.words(.done(after: 0.02, heard: true)) == "Started in 0.1 s"
+              && MicTest.words(.done(after: 0.62, heard: false)) == "Started in 0.6 s. Only silence came from it", "microphone test: Settings says how it stands in a few words")
+        var levels = 0
+        let shown = test.onLevel
+        test.onLevel = { level in levels += 1; shown?(level) }
+        MicTest.length = 0.4
+        test.begin()
+        let starting = test.state
+        await wait(0.2)
+        var heardIt = false
+        if case .hearing = test.state { heardIt = true }
+        check(starting == .starting && heardIt && test.isRunning && levels > 0, "microphone test: it starts, and shows what is heard")
+        await wait(0.4)
+        var over = false
+        if case .done(_, let heard) = test.state { over = heard }
+        check(over && !test.isRunning, "microphone test: it ends by itself, and says how soon the microphone started")
+        MicTest.length = 10
+        test.begin()
+        await wait(0.1)
+        dictation.toggle()
+        let gaveWay = !test.isRunning
+        test.begin()
+        let refused = !test.isRunning
+        dictation.escape()
+        await wait(0.1)
+        check(gaveWay && refused, "microphone test: a dictation ends it, and none begins during one")
+        test.begin()
+        test.stop()
+        check(test.state == .idle, "microphone test: stopped before any sound, it says nothing of it")
+        test.onLevel = shown
+        check(Dictation.Message(title: "NO MICROPHONE", detail: "Connect one to dictate", good: false).title.count <= "NOTHING HEARD".count && Microphone.noneFound == "No microphone found", "microphone: a Mac with none says so, and what to do")
+        Mics.pretendsWireless = true
+        let wireless = Mics.isWireless(nil)
+        Mics.pretendsWireless = false
+        check(wireless && !Mics.isWireless(nil) && Mics.words(wireless: true) == "Bluetooth: wait for the dots to light" && Mics.words(wireless: false).isEmpty, "microphone: Settings says so of a Bluetooth one")
+    }
 
     private static func clipboard() async {
         let board = Typist.board
@@ -1176,7 +1264,15 @@ enum CoreSelfTest {
         check(nano.words == "On this Mac" && !nano.use.isHidden, "welcome: one that is here and not in use can be chosen")
         nano.show(.absent(canFetch: true, problem: "The download stopped"))
         check(nano.about.stringValue == "The download stopped" && nano.get.title == "Try Again", "welcome: a download that stopped says so and can be tried again")
+        // Under them, the model that tidies what they write.
+        let tidy = welcome.tidyRow
+        check(tidy.tidies && tidy.name.stringValue == "Spokenly Cleanup 1" && tidy.about.stringValue == "Tidies the text: takes out repeats and corrections." && tidy.badge.stringValue == "OPTIONAL" && !tidy.badge.isHidden,
+              "welcome: the model that tidies has a line of its own, says what it is for, and that it can be left")
+        check(tidy.words == "Download, \(Extra.cleanup.size)" && tidy.get.isHidden && !tidy.getQuietly.isHidden, "welcome: it has its size and a quiet button, the lit one being Nano's")
+        tidy.show(.here(inUse: true))
+        check(tidy.words == "In use" && tidy.use.isHidden, "welcome: once here it is in use")
         welcome.refreshModels()
+        check(tidy.state == .absent(canFetch: Models.shared.canFetch(.cleanup), problem: nil), "welcome: and it shows how things stand on this Mac")
         welcome.back.action?()
         check(welcome.step == .access, "welcome: Back goes back a page")
         welcome.go(to: .practice)

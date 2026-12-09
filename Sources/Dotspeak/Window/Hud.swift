@@ -262,6 +262,9 @@ final class HudView: FlippedView {
 
     /// What is on screen: the pill, unless there are words to show. Those are what is heard, when that is
     /// switched on, and anything the app has to say.
+    /// The colour of the word and the dots while the microphone has not started.
+    static let waiting = Look.tertiary
+
     static func form(live: Bool, note: String, message: Dictation.Message?) -> CGSize {
         live || message != nil || !note.isEmpty ? size : pill
     }
@@ -294,8 +297,13 @@ final class HudView: FlippedView {
         }
     }
 
-    func show(state: Dictation.State, heard: String, note: String, message: Dictation.Message?, elapsed: TimeInterval, key: String, live: Bool = true, editing: Bool = false) {
-        let words = Self.words(state: state, heard: heard, note: note, message: message, elapsed: elapsed, key: key, live: live, editing: editing)
+    func show(state: Dictation.State, heard: String, note: String, message: Dictation.Message?, elapsed: TimeInterval, key: String, live: Bool = true, editing: Bool = false, hearing: Bool = true) {
+        var words = Self.words(state: state, heard: heard, note: note, message: message, elapsed: elapsed, key: key, live: live, editing: editing)
+        // Until the microphone has started nothing is heard, and nothing is lit: the colour is the sign to speak.
+        if !hearing, state == .listening || state == .locked {
+            words.colour = Self.waiting
+            if !words.said, note.isEmpty { words.line = "The microphone is starting" }
+        }
         let fresh = words.word != shownWord
         shownWord = words.word
         word.write(words.word, lit: words.colour)
@@ -411,11 +419,13 @@ final class Hud {
         var elapsed: TimeInterval = 0
         /// What is said is what to do with the selected text.
         var editing = false
+        /// The microphone has started. Until it has, the dots are unlit.
+        var hearing = true
     }
 
     func refresh() {
         let dictation = Dictation.shared
-        show(Moment(state: dictation.state, heard: dictation.heard, note: dictation.note, message: dictation.message, elapsed: dictation.elapsed, editing: dictation.editing != nil),
+        show(Moment(state: dictation.state, heard: dictation.heard, note: dictation.note, message: dictation.message, elapsed: dictation.elapsed, editing: dictation.editing != nil, hearing: dictation.hearing),
              live: Preferences.shared.showsWords)
     }
 
@@ -426,7 +436,7 @@ final class Hud {
         if wanted {
             if !isShown { place() }
             fit(HudView.form(live: live, note: moment.note, message: message))
-            view.show(state: moment.state, heard: moment.heard, note: moment.note, message: message, elapsed: moment.elapsed, key: Self.keyWords, live: live, editing: moment.editing)
+            view.show(state: moment.state, heard: moment.heard, note: moment.note, message: message, elapsed: moment.elapsed, key: Self.keyWords, live: live, editing: moment.editing, hearing: moment.hearing)
         }
         guard wanted != isShown else { return }
         isShown = wanted

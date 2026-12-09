@@ -161,7 +161,15 @@ final class ModelIntroRow: FlippedView {
         case here(inUse: Bool)
     }
 
+    /// The model that writes words down. The row of the one that tidies has `.mac` here, which has no row of its own.
     let model: Engine
+    /// The row of the model that tidies what the others wrote.
+    let tidies: Bool
+    private let title: String
+    private let blurb: String
+    private let sizeWords: String
+    /// The row with the lit button: the one to start with.
+    private let prominent: Bool
     let name = Make.label(size: 13.5, weight: .semibold, color: Look.text)
     let badge = Make.label("RECOMMENDED", size: 9.5, weight: .semibold, color: Look.accent)
     let about = Make.label(size: 12.5, color: Look.secondary)
@@ -195,6 +203,18 @@ final class ModelIntroRow: FlippedView {
         }
     }
 
+    /// What the model that tidies is for.
+    static let tidierAbout = "Tidies the text: takes out repeats and corrections."
+
+    /// How the model that tidies stands right now. In use is Tidy with a model switched on.
+    static func tidierState() -> State {
+        if let pretended = WelcomePane.pretendedTidier { return pretended }
+        let models = Models.shared
+        if models.isFetching(.cleanup) { return .fetching(models.extraProgress[.cleanup] ?? 0) }
+        if models.has(.cleanup) { return .here(inUse: Polisher.wanted) }
+        return .absent(canFetch: models.canFetch(.cleanup), problem: models.extraProblems[.cleanup])
+    }
+
     /// How a model stands right now.
     static func state(of model: Engine) -> State {
         if let pretended = WelcomePane.pretended[model] { return pretended }
@@ -204,14 +224,32 @@ final class ModelIntroRow: FlippedView {
         return .absent(canFetch: models.canFetch(model), problem: models.problems[model])
     }
 
-    init(_ model: Engine) {
+    convenience init(_ model: Engine) {
+        self.init(model: model, tidies: false, title: model.title, blurb: Self.about(model), size: model.size)
+    }
+
+    /// The row of the model that tidies.
+    static func tidier() -> ModelIntroRow {
+        ModelIntroRow(model: .mac, tidies: true, title: CleanupFiles.title, blurb: tidierAbout, size: Extra.cleanup.size)
+    }
+
+    private init(model: Engine, tidies: Bool, title: String, blurb: String, size sizeWords: String) {
         self.model = model
+        self.tidies = tidies
+        self.title = title
+        self.blurb = blurb
+        self.sizeWords = sizeWords
+        prominent = !tidies && model == Self.recommended
         get = PillButton("Download")
         super.init(frame: .zero)
         wantsLayer = true
-        name.stringValue = model.title
-        badge.isHidden = model != Self.recommended
-        size.stringValue = model.size
+        name.stringValue = title
+        badge.isHidden = !prominent && !tidies
+        if tidies {
+            badge.stringValue = "OPTIONAL"
+            badge.textColor = Look.tertiary.ns()
+        }
+        size.stringValue = sizeWords
         size.alignment = .right
         percent.showsGrid = false
         rule.backgroundColor = RGB.white.cg(0.06)
@@ -243,7 +281,7 @@ final class ModelIntroRow: FlippedView {
     /// What the row says, as one line.
     var words: String {
         switch state {
-        case .absent(_, let problem): return problem ?? "Download, \(model.size)"
+        case .absent(_, let problem): return problem ?? "Download, \(sizeWords)"
         case .fetching(let share): return "Downloading, \(Self.percent(share))"
         case .here(let inUse): return inUse ? "In use" : "On this Mac"
         }
@@ -260,7 +298,7 @@ final class ModelIntroRow: FlippedView {
         switch next {
         case .absent(let canFetch, let wrong):
             problem = wrong
-            let button: NSView = model == Self.recommended ? get : getQuietly
+            let button: NSView = prominent ? get : getQuietly
             get.title = wrong == nil ? "Download" : "Try Again"
             getQuietly.title = get.title
             getQuietly.isEnabled = canFetch
@@ -276,7 +314,7 @@ final class ModelIntroRow: FlippedView {
             lit = inUse ? 1 : 0.4
             shown = inUse ? [ready] : [ready, use]
         }
-        about.stringValue = problem ?? Self.about(model)
+        about.stringValue = problem ?? blurb
         about.textColor = (problem == nil ? Look.secondary : Look.red).ns()
         // One set of controls gives way to the next.
         let kind: (State) -> Int = { state in
@@ -324,7 +362,7 @@ final class ModelIntroRow: FlippedView {
             pop.toValue = 1
             lamp.add(pop, forKey: "pop")
         }
-        setAccessibilityLabel("\(model.title). \(about.stringValue) \(words)")
+        setAccessibilityLabel("\(title). \(about.stringValue) \(words)")
         needsLayout = true
     }
 
@@ -340,7 +378,7 @@ final class ModelIntroRow: FlippedView {
         // Not here: the size, and the button.
         var x = centred(get, CGSize(width: get.fitting, height: PillButton.height), right: right)
         _ = centred(getQuietly, CGSize(width: getQuietly.fitting, height: QuietButton.height), right: right)
-        if model != Self.recommended { x = getQuietly.frame.minX }
+        if !prominent { x = getQuietly.frame.minX }
         _ = centred(size, CGSize(width: 70, height: 16), right: x - 12)
         // Arriving: the bar, how far, and the way to stop.
         x = centred(stop, CGSize(width: 20, height: 20), right: right)
@@ -380,6 +418,7 @@ final class WelcomePane: FlippedView {
 
     /// Debug: how the models are made to look for a picture, whatever is on this Mac.
     static var pretended: [Engine: ModelIntroRow.State] = [:]
+    static var pretendedTidier: ModelIntroRow.State?
 
     private(set) var step = Step.hello
     private let hello = FlippedView()
@@ -413,6 +452,9 @@ final class WelcomePane: FlippedView {
     private let modelsLine = Make.label("A model is downloaded once and then runs on this Mac.", size: 13, color: Look.secondary)
     private let modelCard = CardView()
     let modelRows: [ModelIntroRow] = [ModelIntroRow(.nano), ModelIntroRow(.transcribe), ModelIntroRow(.parakeet)]
+    /// Under them, on a card of its own, the model that tidies what they write.
+    private let tidyCard = CardView()
+    let tidyRow = ModelIntroRow.tidier()
     private let modelsNote = Make.label("Or go on without one: macOS's own recognition needs no download. Settings has all of this too.", size: 12, color: Look.tertiary)
 
     // Trying it.
@@ -452,7 +494,15 @@ final class WelcomePane: FlippedView {
             }
         }
         modelRows.last?.ruled = false
-        for view in [modelsTitle, modelsLine, modelCard, modelsNote] as [NSView] { models.addSubview(view) }
+        tidyCard.addSubview(tidyRow)
+        tidyRow.ruled = false
+        tidyRow.onGet = { [weak self] in self?.takeTidier() }
+        tidyRow.onUse = { [weak self] in self?.useTidier() }
+        tidyRow.onStop = { [weak self] in
+            Models.shared.stop(.cleanup)
+            self?.refreshModels()
+        }
+        for view in [modelsTitle, modelsLine, modelCard, tidyCard, modelsNote] as [NSView] { models.addSubview(view) }
         for page in pages {
             page.wantsLayer = true
             for view in page.subviews { view.wantsLayer = true }
@@ -546,7 +596,7 @@ final class WelcomePane: FlippedView {
         switch step {
         case .hello: return [glyph, title, line, typed.isHidden ? demo : typed, caption]
         case .access: return [accessTitle, accessLine, card] + shownRows + [promise]
-        case .models: return [modelsTitle, modelsLine, modelCard] + modelRows + [modelsNote]
+        case .models: return [modelsTitle, modelsLine, modelCard] + modelRows + [tidyCard, tidyRow, modelsNote]
         case .practice: return [practiceTitle, practiceLine, box, status]
         }
     }
@@ -663,8 +713,27 @@ final class WelcomePane: FlippedView {
         refreshModels()
     }
 
+    /// Downloads the model that tidies. Asked for here, it is put to use when it has arrived.
+    private func takeTidier() {
+        Models.shared.fetch(.cleanup) { [weak self] arrived in
+            if arrived { self?.useTidier() } else { self?.refreshModels() }
+        }
+        refreshModels()
+    }
+
+    /// Switches Tidy with a model on, with the tidying by rule it goes after.
+    private func useTidier() {
+        Preferences.shared.cleansUp = true
+        Preferences.shared.polishes = true
+        if Polisher.wanted { Polisher.shared.prepare() }
+        Rest.used()
+        refreshModels()
+    }
+
     func refreshModels() {
-        for row in modelRows { row.show(ModelIntroRow.state(of: row.model), moving: window != nil && !isHidden && step == .models) }
+        let moving = window != nil && !isHidden && step == .models
+        for row in modelRows { row.show(ModelIntroRow.state(of: row.model), moving: moving) }
+        tidyRow.show(ModelIntroRow.tidierState(), moving: moving)
     }
 
     func refresh() {
@@ -730,7 +799,7 @@ final class WelcomePane: FlippedView {
 
         // Who writes the words down.
         let modelsTall = ModelIntroRow.height * CGFloat(modelRows.count)
-        tall = 28 + 8 + 18 + 24 + modelsTall + 16 + 16
+        tall = 28 + 8 + 18 + 24 + modelsTall + 12 + ModelIntroRow.height + 16 + 16
         y = max(((room - tall) / 2).rounded(), 24)
         modelsTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 28)
         y += 28 + 8
@@ -740,7 +809,10 @@ final class WelcomePane: FlippedView {
         for (index, row) in modelRows.enumerated() {
             row.frame = CGRect(x: 0, y: CGFloat(index) * ModelIntroRow.height, width: width, height: ModelIntroRow.height)
         }
-        y += modelsTall + 16
+        y += modelsTall + 12
+        tidyCard.frame = CGRect(x: (middle - width / 2).rounded(), y: y, width: width, height: ModelIntroRow.height)
+        tidyRow.frame = CGRect(x: 0, y: 0, width: width, height: ModelIntroRow.height)
+        y += ModelIntroRow.height + 16
         modelsNote.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
 
         // Trying it.

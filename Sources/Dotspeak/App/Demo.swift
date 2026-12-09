@@ -12,7 +12,7 @@ enum Demo {
 
     static let terms = [
         Term(write: "Dotspeak", heard: ["dot speak", "dots peak"]),
-        Term(write: "Priya", heard: ["pria"]),
+        Term(write: "Nadia", heard: ["nadya"]),
         Term(write: "GitHub", heard: ["git hub"]),
         Term(write: "Kubernetes", heard: ["cooper netties"]),
         Term(write: "Saoirse", heard: ["sir sha", "seer sha"]),
@@ -26,9 +26,9 @@ enum Demo {
 
     /// What was dictated, newest first: the text, the app, how long ago in minutes, and for how many seconds.
     static let said: [(text: String, app: String, ago: Double, seconds: Double)] = [
-        ("Hi Priya, thanks for the notes. I'll send the draft by Friday.", "Mail", 2, 6),
+        ("Hi Nadia, the photos from Saturday are in. Pick the ones you like and I'll print them.", "Mail", 2, 7),
         ("Refactor the parser so it reads one line at a time, then add a test for empty input.", "Xcode", 14, 8),
-        ("Let's move the stand-up to 9:30 tomorrow.", "Messages", 38, 4),
+        ("Dinner is at 7:30 on Thursday.", "Messages", 38, 4),
         ("Pick up milk, eggs and coffee on the way home.", "Notes", 61, 5),
         ("The new shelf arrives on Tuesday.\n\nCan you be home between two and four?", "Messages", 95, 9),
         ("Three things for the release: update the screenshots, write the notes, and check the download link.", "Notes", 26 * 60, 11),
@@ -85,7 +85,7 @@ enum Demo {
         hud.fit(scene == "hud-short" ? HudView.pill : HudView.size)
         switch scene {
         case "hud-short":
-            view.show(state: .listening, heard: "Hi Priya, thanks for the notes.", note: "", message: nil, elapsed: 5, key: "fn", live: false)
+            view.show(state: .listening, heard: "Hi Nadia, the photos from Saturday are in.", note: "", message: nil, elapsed: 5, key: "fn", live: false)
             view.small.set(voice)
         case "hud-locked":
             view.show(state: .locked, heard: "", note: "", message: nil, elapsed: 2, key: "fn")
@@ -95,7 +95,7 @@ enum Demo {
         case "hud-copied":
             view.show(state: .idle, heard: "", note: "", message: Dictation.Message(title: "COPIED", detail: "Paste it with ⌘V", good: true), elapsed: 0, key: "fn")
         default:
-            view.show(state: .listening, heard: "Hi Priya, thanks for the notes. I'll send the draft by", note: "", message: nil, elapsed: 5, key: "fn")
+            view.show(state: .listening, heard: "Hi Nadia, the photos from Saturday are in. Pick the ones you", note: "", message: nil, elapsed: 5, key: "fn")
             view.meter.set(voice)
         }
         return view

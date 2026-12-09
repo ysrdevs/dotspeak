@@ -430,7 +430,7 @@ final class WelcomePane: FlippedView {
     var onDone: () -> Void = {}
 
     /// What the panel on the first page hears, a word at a time.
-    static let sentence = "Hi Priya, thanks for the notes. I'll send the draft by Friday."
+    static let sentence = "Hi Nadia, the photos from Saturday are in. Pick the ones you like."
 
     override init(frame: CGRect) {
         super.init(frame: frame)

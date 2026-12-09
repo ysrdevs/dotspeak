@@ -11,6 +11,9 @@ struct Shortcut: Equatable, Hashable {
     /// The shortcut a new user starts with: Control, Option and Space.
     static let standard = Shortcut(keyCode: UInt32(kVK_Space), modifiers: [.control, .option])
 
+    /// The shortcut a new user has for putting the last dictation right: Control, Option and F.
+    static let fixing = Shortcut(keyCode: UInt32(kVK_ANSI_F), modifiers: [.control, .option])
+
     init(keyCode: UInt32, modifiers: NSEvent.ModifierFlags) {
         self.keyCode = keyCode
         self.modifiers = modifiers.intersection(Self.allowed)

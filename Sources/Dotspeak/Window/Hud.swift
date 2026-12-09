@@ -275,7 +275,7 @@ final class HudView: FlippedView {
 
     /// What the panel says for how a dictation stands: the word in dots, its colour, the clock, the line under
     /// it, and whether that line is something that was said.
-    static func words(state: Dictation.State, heard: String, note: String, message: Dictation.Message?, elapsed: TimeInterval, key: String, live: Bool = true) -> (word: String, colour: RGB, clock: String, line: String, said: Bool) {
+    static func words(state: Dictation.State, heard: String, note: String, message: Dictation.Message?, elapsed: TimeInterval, key: String, live: Bool = true, editing: Bool = false) -> (word: String, colour: RGB, clock: String, line: String, said: Bool) {
         if state == .idle, let message {
             return (message.title, message.good ? Look.accent : Look.red, "", message.detail, false)
         }
@@ -283,18 +283,19 @@ final class HudView: FlippedView {
         let heardLine = live ? Dictation.firstLine(heard) : ""
         switch state {
         case .writing:
+            if editing { return ("CHANGING", Look.accent, clock, note.isEmpty ? "One moment" : note, false) }
             return ("WRITING", Look.accent, clock, heardLine.isEmpty ? "One moment" : heardLine, !heardLine.isEmpty)
         case .locked:
             if !heardLine.isEmpty { return ("HANDS-FREE", Look.accent, clock, heardLine, true) }
             return ("HANDS-FREE", Look.accent, clock, note.isEmpty ? "Press \(key) again to type it. esc cancels" : note, false)
         default:
-            if !heardLine.isEmpty { return ("LISTENING", Look.accent, clock, heardLine, true) }
-            return ("LISTENING", Look.accent, clock, note.isEmpty ? "Speak, then let go to type it" : note, false)
+            if !heardLine.isEmpty { return (editing ? "EDITING" : "LISTENING", Look.accent, clock, heardLine, true) }
+            return (editing ? "EDITING" : "LISTENING", Look.accent, clock, note.isEmpty ? "Speak, then let go to type it" : note, false)
         }
     }
 
-    func show(state: Dictation.State, heard: String, note: String, message: Dictation.Message?, elapsed: TimeInterval, key: String, live: Bool = true) {
-        let words = Self.words(state: state, heard: heard, note: note, message: message, elapsed: elapsed, key: key, live: live)
+    func show(state: Dictation.State, heard: String, note: String, message: Dictation.Message?, elapsed: TimeInterval, key: String, live: Bool = true, editing: Bool = false) {
+        let words = Self.words(state: state, heard: heard, note: note, message: message, elapsed: elapsed, key: key, live: live, editing: editing)
         let fresh = words.word != shownWord
         shownWord = words.word
         word.write(words.word, lit: words.colour)
@@ -408,11 +409,13 @@ final class Hud {
         var note = ""
         var message: Dictation.Message?
         var elapsed: TimeInterval = 0
+        /// What is said is what to do with the selected text.
+        var editing = false
     }
 
     func refresh() {
         let dictation = Dictation.shared
-        show(Moment(state: dictation.state, heard: dictation.heard, note: dictation.note, message: dictation.message, elapsed: dictation.elapsed),
+        show(Moment(state: dictation.state, heard: dictation.heard, note: dictation.note, message: dictation.message, elapsed: dictation.elapsed, editing: dictation.editing != nil),
              live: Preferences.shared.showsWords)
     }
 
@@ -423,7 +426,7 @@ final class Hud {
         if wanted {
             if !isShown { place() }
             fit(HudView.form(live: live, note: moment.note, message: message))
-            view.show(state: moment.state, heard: moment.heard, note: moment.note, message: message, elapsed: moment.elapsed, key: Self.keyWords, live: live)
+            view.show(state: moment.state, heard: moment.heard, note: moment.note, message: message, elapsed: moment.elapsed, key: Self.keyWords, live: live, editing: moment.editing)
         }
         guard wanted != isShown else { return }
         isShown = wanted

@@ -45,6 +45,10 @@ final class Dictation {
     private var pending: DispatchWorkItem?
     private var ticker: Timer?
     private var app = ""
+    /// The text that was selected when the dictation began, when what is said is what to do with it.
+    private(set) var editing: String?
+    /// The app the dictation began in, for what it is and what page it shows.
+    private var target: NSRunningApplication?
     /// What is writing this dictation down.
     private(set) var engine = Engine.mac
     /// Counts dictations, so an answer that comes late is not taken for the next one's.
@@ -102,6 +106,7 @@ final class Dictation {
         Hotkeys.onDown = { shared.down(held: false) }
         Hotkeys.onUp = { shared.up() }
         Hotkeys.onEscape = { shared.escape() }
+        Hotkeys.onFix = { if shared.state == .idle { FixWindow.shared.fixLast() } }
     }
 
     // MARK: Keys
@@ -228,7 +233,15 @@ final class Dictation {
         note = ""
         message = nil
         shownSecond = -1
-        app = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
+        target = NSWorkspace.shared.frontmostApplication
+        app = target?.localizedName ?? ""
+        // With text selected, and when it was asked for, what is said is an instruction for that text.
+        editing = nil
+        if Preferences.shared.editsBySpeech, Editor.standing == .ready, let selected = Typist.selectedText(),
+           selected.contains(where: { !$0.isWhitespace }), selected.count <= Editor.longest {
+            editing = selected
+            note = "Say what to change in the selected text"
+        }
         began = Date()
         state = logic.isLocked ? .locked : .listening
         Hotkeys.holdEscape(true)
@@ -280,9 +293,16 @@ final class Dictation {
     private func write(_ said: String, seconds: Double) {
         let options = Preferences.shared.rules(for: said)
         let text = Rules.apply(said, options)
+        if let selected = editing {
+            change(selected, as: text, said: said, seconds: seconds)
+            return
+        }
         // A model goes over the text when one is asked for, loaded, and knows the language. One that is
         // still loading, or slow, does not hold the words back.
-        guard Polisher.wanted, Polisher.shared.isReady, Polish.wants(text, language: options.language, snippets: options.snippets) else {
+        // It is told where the text goes: the app, and the end of the sentence the text carries on.
+        let ready = Polisher.wanted && Polisher.shared.isReady && !text.isEmpty
+        let hint = ready ? Polish.hint(Preferences.shared.tone, in: place()) : Polish.Hint()
+        guard ready, Polish.wants(text, language: options.language, snippets: options.snippets, hint: hint) else {
             land(text, said: said, seconds: seconds)
             return
         }
@@ -294,10 +314,52 @@ final class Dictation {
             self.land(tidy.flatMap { $0.isEmpty ? nil : $0 } ?? text, said: said, seconds: seconds)
         }
         let patience = Self.tidyingTime(for: text)
-        Polisher.shared.tidy(text, terms: options.terms, within: patience) { tidy in
+        Polisher.shared.tidy(text, hint: hint, terms: options.terms, within: patience) { tidy in
             DispatchQueue.main.async { MainActor.assumeIsolated { finish(tidy) } }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + patience + 0.05) { finish(nil) }
+    }
+
+    /// What was said is what to do with the selected text: a model changes it, and it is typed over the
+    /// selection. When the model has nothing to offer, the text is left as it was.
+    private func change(_ selected: String, as instruction: String, said: String, seconds: Double) {
+        guard !instruction.isEmpty else {
+            state = .idle
+            heard = ""
+            note = ""
+            editing = nil
+            say("NOTHING HEARD", "Say what to change", good: false)
+            return
+        }
+        let mine = run
+        heard = ""
+        note = "Changing the text"
+        changed()
+        Editor.edit(selected, as: instruction) { [weak self] result in
+            guard let self, mine == self.run, self.state == .writing else { return }
+            self.state = .idle
+            self.note = ""
+            self.editing = nil
+            guard let result, result != selected else {
+                self.say("NOT CHANGED", "The text was left as it was", good: false)
+                return
+            }
+            let outcome = Typist.typeOver(result)
+            self.written += 1
+            self.lastTarget = self.target
+            History.shared.add(Entry(date: Date(), text: result, heard: said, app: self.app, seconds: seconds, words: Rules.wordCount(result), copied: outcome == .copied, before: selected))
+            if outcome == .typed {
+                self.say("CHANGED", Self.firstLine(result), good: true, routine: true)
+            } else {
+                self.say("COPIED", "Paste it with ⌘V", good: true)
+            }
+        }
+    }
+
+    /// Where the text is about to go: the app the dictation began in, the page it shows if it is a browser,
+    /// and what stands before the cursor. Read on this Mac for the model that tidies, and kept nowhere.
+    private func place() -> Polish.Place {
+        Polish.Place(app: app, bundle: target?.bundleIdentifier ?? "", site: Typist.site(of: target), before: Typist.textBeforeCursor(Polish.most + 40) ?? "")
     }
 
     /// The text is ready: it is typed and kept.
@@ -311,6 +373,7 @@ final class Dictation {
         }
         let outcome = Typist.type(text)
         written += 1
+        lastTarget = target
         History.shared.add(Entry(date: Date(), text: text, heard: said, app: app, seconds: seconds, words: Rules.wordCount(text), copied: outcome == .copied))
         // Whoever has dictated needs no welcome any more.
         if !Preferences.shared.welcomed { Preferences.shared.welcomed = true }
@@ -332,6 +395,7 @@ final class Dictation {
         state = .idle
         heard = ""
         note = ""
+        editing = nil
         changed()
     }
 
@@ -344,7 +408,17 @@ final class Dictation {
         state = .idle
         heard = ""
         note = ""
+        editing = nil
         say("STOPPED", words, good: false)
+    }
+
+    /// The app the last dictation was typed in, for putting it right there.
+    private(set) var lastTarget: NSRunningApplication?
+
+    /// Shows a word on the panel for a moment, for something done outside a dictation.
+    func tell(_ title: String, _ detail: String, good: Bool) {
+        guard state == .idle else { return }
+        say(title, detail, good: good)
     }
 
     /// Shows a word on the panel for a moment.

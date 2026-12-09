@@ -7,10 +7,10 @@ enum CleanupSelfTest {
     private static func check(_ ok: Bool, _ what: String) { SelfTest.check(ok, what) }
     private static func note(_ what: String) { print("     \(what)") }
 
-    private static func tidy(_ text: String, terms: [Term] = [], within seconds: Double = 20) async -> (text: String?, took: Double) {
+    private static func tidy(_ text: String, hint: Polish.Hint = Polish.Hint(), terms: [Term] = [], within seconds: Double = 20) async -> (text: String?, took: Double) {
         let began = Date()
         let tidy: String? = await withCheckedContinuation { done in
-            Polisher.shared.tidy(text, terms: terms, within: seconds) { done.resume(returning: $0) }
+            Polisher.shared.tidy(text, hint: hint, terms: terms, within: seconds) { done.resume(returning: $0) }
         }
         return (tidy, Date().timeIntervalSince(began))
     }
@@ -59,6 +59,25 @@ enum CleanupSelfTest {
         check(few.text == "Thanks so much\nSam", "cleanup: a few words on a line are left as they are")
         let named = await tidy("Can you ask Seersha whether the upgrade can wait until next week?", terms: [Term(write: "Saoirse", heard: ["Seersha"])])
         check(named.text?.contains("Saoirse") == true, "cleanup: the dictionary has the last word on a name")
+
+        // Told where the text goes.
+        let on = await tidy("Ship it today. The tests are green.", hint: Polish.Hint(before: "I think we should"))
+        check(on.text == "ship it today. The tests are green.", "cleanup: told what stands before the cursor, it carries the sentence on (\(on.text ?? "nothing"))")
+        let time = await tidy("Nine thirty.", hint: Polish.Hint(before: "The meeting is at"))
+        check(time.text == "9:30.", "cleanup: a few words too (\(time.text ?? "nothing"))")
+        let name = await tidy("Saoirse will bring the projector.", hint: Polish.Hint(before: "We talked to Nadia and"))
+        check(name.text == "Saoirse will bring the projector.", "cleanup: a name keeps its capital (\(name.text ?? "nothing"))")
+        let chat = await tidy("Sounds good, I'll ping you when the build is green.", hint: Polish.Hint(app: "Slack", tone: "casual"))
+        check(chat.text == "Sounds good, I'll ping you when the build is green", "cleanup: a casual tone leaves the last full stop out (\(chat.text ?? "nothing"))")
+        let small = await tidy("Sounds good.", hint: Polish.Hint(app: "Slack", tone: "very casual"))
+        check(small.text == "sounds good", "cleanup: a very casual one writes small letters (\(small.text ?? "nothing"))")
+        let asked = await tidy("Are we still on for Thursday?", hint: Polish.Hint(app: "Slack", tone: "casual"))
+        check(asked.text == "Are we still on for Thursday?", "cleanup: a question keeps its mark (\(asked.text ?? "nothing"))")
+        let odd = await tidy("Sounds good, I'll ping you when the build is green.", hint: Polish.Hint(app: "Slack", before: "hey are you around"))
+        check(odd.text?.first?.isLetter == true && odd.text?.lowercased().hasPrefix("sounds good") == true, "cleanup: it does not end what stands before with a mark of its own (\(odd.text ?? "nothing"))")
+        let talk = await tidy([String](repeating: long, count: 2).joined(separator: " "), hint: Polish.Hint(app: "Slack", tone: "casual"))
+        let stops = talk.text?.filter { $0 == "." }.count ?? 0
+        check(stops >= 8 && talk.text?.hasSuffix("the next day") == true && talk.text?.contains("the next day. ") == true, "cleanup: in a long casual text only the very end loses its full stop")
 
         // Longer than the model takes at once: it goes a stretch at a time.
         let much = [String](repeating: long, count: 4).joined(separator: " ")

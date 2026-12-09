@@ -20,12 +20,15 @@ enum DebugTools {
         let icon = App.environment["DOTSPEAK_CAPTURE_ICON"]
         let film = App.environment["DOTSPEAK_FILM"]
         let look = App.environment["DOTSPEAK_LOOK"].flatMap(Double.init)
-        guard wantsTest != nil || capture != nil || icon != nil || film != nil || look != nil else { return false }
+        let bench = arguments.contains("--bench")
+        guard wantsTest != nil || capture != nil || icon != nil || film != nil || look != nil || bench else { return false }
         guard App.scratchHome != nil else {
             print("Set DOTSPEAK_HOME to a scratch folder first.")
             exit(2)
         }
-        if let wantsTest {
+        if bench {
+            Task { @MainActor in exit(Int32(await BenchTool.run())) }
+        } else if let wantsTest {
             Task { @MainActor in
                 let failed = await SelfTest.run(wantsTest)
                 exit(failed == 0 ? 0 : 1)

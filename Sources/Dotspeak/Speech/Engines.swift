@@ -84,24 +84,62 @@ enum Engine: String, CaseIterable {
         let code = Locale(identifier: language ?? Locale.current.identifier).language.languageCode?.identifier ?? "en"
         return languages.contains(code)
     }
+
+    /// The languages it can be told to listen for: every one the Mac has for its own recognition, and for a
+    /// model only its own, each in the forms the Mac has for it and by itself where the Mac has none.
+    func offered(from mac: [String]) -> [String] {
+        guard let languages else { return mac }
+        let code: (String) -> String = { Locale(identifier: $0).language.languageCode?.identifier ?? "" }
+        var found = mac.filter { languages.contains(code($0)) }
+        found += languages.subtracting(found.map(code))
+        return found.sorted { Listener.languageName($0).localizedCaseInsensitiveCompare(Listener.languageName($1)) == .orderedAscending }
+    }
+
+    /// Whether a choice of language is one it can be given. Only a model tells languages apart, and the
+    /// Mac's own language is a choice only where it is one of the model's.
+    func offers(_ language: String?, mac: [String]) -> Bool {
+        if language == Preferences.anyLanguage { return self != .mac }
+        guard let language else { return writes(nil) }
+        // Before the Mac has said what it knows, nothing can be ruled out.
+        return self == .mac ? mac.isEmpty || mac.contains(language) : writes(language)
+    }
+}
+
+extension Preferences {
+    /// What writes the words down as things stand: the chosen model when its files are on this Mac.
+    @MainActor
+    var writer: Engine { engine != .mac && Models.shared.has(engine) ? engine : .mac }
+
+    /// A language that what writes the words down does not offer gives way: to whatever is spoken with a
+    /// model, which can tell, and to the Mac's own language without one.
+    @MainActor
+    func settleLanguage() {
+        let writer = writer
+        guard !writer.offers(language, mac: Listener.languages) else { return }
+        language = writer == .mac ? nil : Self.anyLanguage
+        NotificationCenter.default.post(name: Models.changed, object: nil)
+    }
 }
 
 extension App {
+    struct Credit: Equatable {
+        var name: String
+        var by: String
+    }
+
     /// Whose work the models are: their licences ask that it be said.
-    static let credits = """
-        Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML conversion is by FluidInference.
-        Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0.
-        Spokenly Cleanup 1 by Spokenly, under Apache 2.0, is a fine-tune of Alibaba Cloud's Qwen3-0.6B-Base.
-        """
+    static let credited = [
+        Credit(name: "Parakeet TDT 0.6B v3", by: "NVIDIA, under CC BY 4.0. Core ML conversion by FluidInference."),
+        Credit(name: "Transcribe 2 and Transcribe 2 Nano", by: "Cohere, under Apache 2.0."),
+        Credit(name: "Spokenly Cleanup 1", by: "Spokenly, under Apache 2.0. A fine-tune of Alibaba Cloud's Qwen3-0.6B-Base."),
+        Credit(name: "Speech recognition and Speak to edit", by: "Apple's own, as part of macOS."),
+    ]
+
+    static let website = URL(string: "https://dotspeak.app")!
+    static var sourcePage: URL { URL(string: "https://github.com/\(App.repository)")! }
 
     @MainActor
-    static func about() {
-        NSApp.activate(ignoringOtherApps: true)
-        let words = NSAttributedString(string: credits, attributes: [
-            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor,
-        ])
-        NSApp.orderFrontStandardAboutPanel(options: [.credits: words])
-    }
+    static func about() { AboutWindow.shared.open() }
 }
 
 /// A place a model's files can be fetched from. A flat one has no folders: a file is named by its path, with
@@ -378,12 +416,14 @@ final class Models: NSObject {
     func take(_ engine: Engine, then done: @escaping () -> Void = {}) {
         if has(engine) {
             Preferences.shared.engine = engine
+            Preferences.shared.settleLanguage()
             if engine == .mac { Scribes.shared.forget() } else { Scribes.shared.prepare(engine) }
             done()
         } else {
             fetch(engine) { arrived in
                 if arrived {
                     Preferences.shared.engine = engine
+                    Preferences.shared.settleLanguage()
                     Scribes.shared.prepare(engine)
                 }
                 done()
@@ -403,6 +443,7 @@ final class Models: NSObject {
         }
         here[engine] = nil
         problems[engine] = nil
+        Preferences.shared.settleLanguage()
         // What timed the words of the Transcribe models has no use once the last of them is gone.
         if engine.wantsWordFiles, !Engine.allCases.contains(where: { $0.wantsWordFiles && has($0) }) { removeWordFiles() }
         told()

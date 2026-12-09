@@ -25,20 +25,27 @@ final class Listener: @unchecked Sendable {
     /// For checks: with a model writing the words down, the Mac's own recognition, which only shows them as
     /// they come, can be left out.
     nonisolated(unsafe) static var showsWords = true
+    /// Whether a model that is loaded writes a dictation while it is spoken. Its words are then the ones shown.
+    nonisolated(unsafe) static var glimpses = App.environment["DOTSPEAK_GLIMPSES"] != "off"
+    /// For checks: stands in for the model that writes a piece of sound down.
+    nonisolated(unsafe) static var writer: (@Sendable (_ sound: [Float], _ engine: Engine, _ language: String?, _ tidy: Bool, _ done: @escaping @Sendable (String?) -> Void) -> Void)?
 
     /// The languages speech can be written down in, as locales' names. Filled in a moment after launch.
     nonisolated(unsafe) private(set) static var languages: [String] = []
 
     static func learnLanguages() {
         guard real else {
-            languages = ["de-DE", "en-GB", "en-US", "es-ES", "fr-FR", "ja-JP"]
+            languages = ["de-DE", "en-GB", "en-US", "es-ES", "fr-FR", "hi-IN", "ja-JP"]
             return
         }
         Task.detached {
             var found = Set(await SpeechTranscriber.supportedLocales.map(\.identifier))
             found.formUnion(await DictationTranscriber.supportedLocales.map(\.identifier))
             let sorted = found.sorted { languageName($0).localizedCaseInsensitiveCompare(languageName($1)) == .orderedAscending }
-            await MainActor.run { languages = sorted }
+            await MainActor.run {
+                languages = sorted
+                Preferences.shared.settleLanguage()
+            }
         }
     }
 
@@ -68,8 +75,10 @@ final class Listener: @unchecked Sendable {
     private var scribe = Engine.mac
     private var spoken: String?
     private var tidy = true
-    /// The whole dictation at 16 kHz, for a model.
-    private var sound: [Float] = []
+    /// The dictation as a model writes it while it is spoken.
+    private var running: Running?
+    /// The model is loaded and shows its own words from the start, so the Mac's recognition is not needed.
+    private var modelShows = false
     private var resampler: AVAudioConverter?
     private var pretendTimer: DispatchSourceTimer?
 
@@ -92,7 +101,7 @@ final class Listener: @unchecked Sendable {
         queue.async { [self] in
             reset(language: language, tells: tells, engine: engine, tidy: tidy)
             guard openMicrophone(microphone) else { return }
-            guard engine == .mac || Self.showsWords else { return }
+            guard engine == .mac || (Self.showsWords && !modelShows) else { return }
             starting = true
             start(language: language, terms: terms)
         }
@@ -103,12 +112,30 @@ final class Listener: @unchecked Sendable {
         finals = ""
         passing = ""
         waiting = []
-        sound = []
+        running?.stop()
+        running = nil
+        modelShows = false
         resampler = nil
         scribe = engine
         // A model is told the language, the Mac's own when none was chosen, and nothing when it is to tell.
         spoken = tells ? nil : language ?? Locale.current.identifier
         self.tidy = tidy
+        guard engine != .mac else { return }
+        let spoken = spoken
+        let running = Running(window: engine.window, write: { sound, done in
+            if let writer = Self.writer { writer(sound, engine, spoken, tidy, done) } else { Scribes.shared.write(sound, with: engine, language: spoken, tidy: tidy, done: done) }
+        }, hop: { [queue] body in queue.async(execute: body) }, join: { engine.join($0, $1) }, ready: { Self.writer != nil || Scribes.shared.isReady(engine) })
+        // A model that is loaded shows its own words. One that is still loading leaves that to the Mac's
+        // recognition, which is there at once, until it has words of its own to show.
+        running.glimpses = Self.glimpses
+        modelShows = Self.glimpses && (Self.writer != nil || Scribes.shared.isReady(engine))
+        running.onShown = { [weak self] text in
+            guard let self else { return }
+            self.finals = ""
+            self.passing = text
+            self.main { self.onHeard?(text) }
+        }
+        self.running = running
     }
 
     /// For the speech check: a dictation whose sound is handed over with `give` and not taken from a microphone.
@@ -116,7 +143,7 @@ final class Listener: @unchecked Sendable {
         queue.async { [self] in
             reset(language: language, engine: engine, tidy: tidy)
             self.rate = rate
-            guard engine == .mac || Self.showsWords else { return }
+            guard engine == .mac || (Self.showsWords && !modelShows) else { return }
             starting = true
             start(language: language, terms: terms)
         }
@@ -144,14 +171,14 @@ final class Listener: @unchecked Sendable {
         queue.async { [self] in
             closeMicrophone()
             ended = true
-            if scribe != .mac {
-                // A model writes the whole dictation down afresh. What the Mac showed meanwhile is only used
-                // if the model cannot.
+            if scribe != .mac, let running {
+                // A model writes the dictation: what is left of it to write, when it has been writing all
+                // along. What was shown meanwhile is only used if the model cannot.
                 let shown = heard
-                let whole = sound
-                sound = []
                 shutEar()
-                Scribes.shared.write(whole, with: scribe, language: spoken, tidy: tidy) { [self] said in
+                running.finish { [self] said in
+                    // Only if no other dictation has begun meanwhile: that one has a writer of its own.
+                    if self.running === running { self.running = nil }
                     main { done(said ?? shown) }
                 }
                 return
@@ -193,7 +220,8 @@ final class Listener: @unchecked Sendable {
         queue.async { [self] in
             closeMicrophone()
             ended = true
-            sound = []
+            running?.stop()
+            running = nil
             shutEar()
         }
     }
@@ -293,7 +321,7 @@ final class Listener: @unchecked Sendable {
 
     private func take(_ piece: AVAudioPCMBuffer, level: Float) {
         guard !ended else { return }
-        if scribe != .mac { keep(piece) }
+        if scribe != .mac { keep(piece, level: level) }
         if let feed { feed(piece) } else if starting, waiting.count < 4000 { waiting.append(piece) }
         let now = Date()
         if now.timeIntervalSince(lastLevel) >= 0.04 {
@@ -305,10 +333,10 @@ final class Listener: @unchecked Sendable {
     private static let plain = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
 
     /// Adds a piece to the whole dictation, at the rate the models take.
-    private func keep(_ piece: AVAudioPCMBuffer) {
-        guard let plain = Self.plain, sound.count < 16000 * 900 else { return }
+    private func keep(_ piece: AVAudioPCMBuffer, level: Float) {
+        guard let plain = Self.plain, let running else { return }
         if piece.format.sampleRate == 16000, let data = piece.floatChannelData?[0] {
-            sound.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(piece.frameLength)))
+            running.add(Array(UnsafeBufferPointer(start: data, count: Int(piece.frameLength))), level: level)
             return
         }
         if resampler == nil || resampler?.inputFormat != piece.format { resampler = AVAudioConverter(from: piece.format, to: plain) }
@@ -326,7 +354,7 @@ final class Listener: @unchecked Sendable {
             return piece
         }
         if problem == nil, let data = out.floatChannelData?[0] {
-            sound.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(out.frameLength)))
+            running.add(Array(UnsafeBufferPointer(start: data, count: Int(out.frameLength))), level: level)
         }
     }
 
@@ -431,6 +459,7 @@ final class Listener: @unchecked Sendable {
                     do {
                         try await ear.read { [self] text, settled in
                             queue.async { [self] in
+                                if running?.shown == true { return }
                                 if settled {
                                     finals += text
                                     passing = ""

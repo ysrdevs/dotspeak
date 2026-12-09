@@ -34,6 +34,12 @@ enum AppMenu {
         menu.addItem(ActionItem("Copy Last Dictation", enabled: newest != nil) {
             if let newest { Typist.copy(newest.text) }
         })
+        let fix = ActionItem("Fix Last Dictation…", enabled: newest != nil && dictation.state == .idle) { FixWindow.shared.fixLast() }
+        if let keys = Hotkeys.fixShortcut, let key = keys.menuKey {
+            fix.keyEquivalent = key
+            fix.keyEquivalentModifierMask = keys.modifiers
+        }
+        menu.addItem(fix)
         menu.addItem(.separator())
         menu.addItem(ActionItem("Open \(App.name)") { MainWindow.shared.show() })
         menu.addItem(ActionItem("Settings…", key: ",") { MainWindow.shared.show(.settings) })

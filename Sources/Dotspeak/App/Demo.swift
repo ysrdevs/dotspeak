@@ -54,7 +54,18 @@ enum Demo {
     /// Sets the scene and hands back the view to take the picture of.
     static func stage() -> NSView {
         HistoryPane.now = { Demo.clock }
+        Editor.pretendedStanding = .ready
         if scene.hasPrefix("hud") { return hud() }
+        if scene == "about" {
+            AboutWindow.shared.open()
+            return AboutWindow.shared.root
+        }
+        if scene == "fix" {
+            fill()
+            if let newest = History.shared.entries.first { FixWindow.shared.open(newest) }
+            FixWindow.shared.text = said[0].text.replacingOccurrences(of: "Nadia", with: "Nadja")
+            return FixWindow.shared.root
+        }
         if scene != "empty", !scene.hasPrefix("welcome") { fill() }
         let pane: RootView.Pane
         switch scene {

@@ -14,6 +14,7 @@ The speech is written down on this Mac: by macOS's own recognition, or by a mode
 - **Tap fn twice** to go on with nothing held. Tap once more to finish.
 - **⌃⌥Space** starts and finishes a dictation too, and needs no permission.
 - **esc** cancels, and nothing is typed.
+- **⌃⌥F** opens the last dictation to put it right.
 
 A small pill at the bottom of the screen shows that Dotspeak is listening, and it is gone the moment your words are typed.
 
@@ -42,9 +43,9 @@ The first time it opens, Dotspeak shows the three models with a Download button 
 
 In Settings, **Models** has a Download button for each too, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
 
-**Language** can be a language, the Mac's own, or **Automatic**. With Automatic a model tells which of its languages is spoken, one dictation at a time. macOS's own recognition cannot do that, and listens for the Mac's language.
+**Language** can be a language, the Mac's own, or **Automatic**. The list holds only the languages the chosen model knows. With Automatic a model tells which of its languages is spoken, one dictation at a time. macOS's own recognition cannot do that, and listens for the Mac's language.
 
-With a model chosen, the words panel still shows macOS's words while you speak. When you let go, the model writes the text from the whole recording, which takes well under a second for most dictations. If the model does not know the language chosen, or fails, macOS's words are typed.
+A model writes while you speak. The words panel shows the model's own words, and when you let go after a sentence the text is already there. A dictation longer than the model takes at once, 35 seconds for the Transcribe models and 15 for Parakeet, is written a part at a time while you go on, so letting go never waits for more than the last part. While a model is still loading, macOS's words are shown. If the model fails, they are typed.
 
 Transcribe 2 is the large model Nano is the small one of: slower, though still about a second for half a minute of speech on a recent Mac, and it wants about 3 GB of memory.
 
@@ -80,7 +81,20 @@ With **Tidy what was heard** on, "um" and "uh" are left out, and capitals and sp
 - "Send it to John, no wait, to Maria" becomes "Send it to Maria".
 - Numbers said as words are written as digits.
 
+The model is told where the text is going:
+
+- **Tone** is By App, Formal, Casual or Very Casual. By App leaves the last full stop out in chat apps such as Messages, Slack and WhatsApp, and in their web pages. Casual does so everywhere, and Very Casual writes small letters too.
+- When the cursor sits in the middle of a sentence, the dictation carries that sentence on: it starts with a small letter, and names keep their capital.
+
 It knows English, German, Spanish, French, Chinese, Russian and Japanese. A model can get a sentence wrong, so History keeps what was heard: right-click a dictation and choose Copy What Was Heard. A few words alone, a dictation with a saved text in it, and a text the model is slow over are typed as the rules left them.
+
+## Putting it right, and changing a text
+
+**Fix the last dictation**, ⌃⌥F or in the menu bar, opens the text you just dictated. Change what is wrong and press Done: the text is put right where it was typed, if it still stands right before the cursor, and is copied for you to paste if not. Every word you changed is offered to the Dictionary, so it is written your way from then on. Any dictation in Home can be fixed the same way, from its menu.
+
+![Fixing a dictation: the text, and the changed word offered to the dictionary](docs/fix.png)
+
+**Speak to edit** is off until you switch it on in Settings. With it on, select a text, hold the key and say what to do with it: "make this shorter", "turn this into a list", "fix the grammar". The changed text is typed over the selection, and Home keeps the text as it was: right-click the dictation and choose Copy the Text Before. The language model that comes with macOS does it, on this Mac, so it needs Apple Intelligence switched on. With nothing selected, the key dictates as always. A model can get this wrong too: ⌘Z brings your text back.
 
 ## Dictionary and snippets
 
@@ -145,7 +159,8 @@ In a password field the text is copied and not typed.
 - The first time a language is used, macOS downloads what it needs for it from Apple.
 - A model is downloaded from Hugging Face or GitHub when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
 - History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
-- Dotspeak watches for its one key. It does not read what you type.
+- Dotspeak watches for its keys. It does not read what you type.
+- With Tidy with a model on, Dotspeak reads the name of the app in front, the site when it is a browser, and up to 160 characters before the cursor, to choose the tone and to carry a sentence on. With Speak to edit on, it reads the selected text. Both are used for that one dictation on this Mac and kept nowhere, and a password field is never read.
 - The microphone is open only while Dotspeak is listening, and the pill shows when it is.
 - The local server is off unless you switch it on, and then answers this Mac alone.
 - Once a day Dotspeak asks GitHub which version is newest. That can be switched off. Apart from a model you ask for, it uses the network for nothing else.
@@ -172,15 +187,44 @@ DOTSPEAK_HOME="$(mktemp -d)" build/Dotspeak.app/Contents/MacOS/Dotspeak --self-t
 DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODEL_SOURCE="file://$PWD/models/" build/Dotspeak.app/Contents/MacOS/Dotspeak --self-test engines
 ```
 
-`--self-test cleanup` checks the model that tidies the same way, from `models/cleanup-1`.
+`--self-test cleanup` checks the model that tidies the same way, from `models/cleanup-1`. `--self-test edit` checks Speak to edit against the model macOS has.
 
 `Scripts/convert` holds what turned Transcribe 2 and Transcribe 2 Nano into Core ML files, and how to check the result against the original.
+
+## How fast, and how right
+
+Measured with Dotspeak 1.4.0 on an Apple M3 Ultra, macOS 27.2: 15 pieces of English, 266 seconds in all, spoken by the Mac's own voice.
+
+| Model | On disk | Words wrong | A short dictation | Three minutes | Faster than speech |
+| --- | --- | --- | --- | --- | --- |
+| Parakeet | 632 MB | 0.1 % | 0.06 s | 1.21 s | 124× |
+| Transcribe 2 Nano | 448 MB | 0.0 % | 0.09 s | 2.12 s | 71× |
+| Transcribe 2 | 2.1 GB | 0.0 % | 0.23 s | 4.39 s | 32× |
+
+How long the first seconds of a recording take to write, which is what writing while you speak costs each time:
+
+| Model | 2 s | 5 s | 10 s | 20 s | 30 s | 60 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Parakeet | 0.05 s | 0.06 s | 0.08 s | 0.15 s | 0.23 s | 0.42 s |
+| Transcribe 2 Nano | 0.07 s | 0.11 s | 0.16 s | 0.25 s | 0.34 s | 0.73 s |
+| Transcribe 2 | 0.21 s | 0.26 s | 0.35 s | 0.52 s | 0.69 s | 1.45 s |
+
+The Mac's voice speaks clearly and in a quiet room, so the words wrong say that the models and their conversion work, and little about your voice in your room. The times are the ones to go by. To measure it yourself, on your Mac:
+
+```bash
+DOTSPEAK_HOME="$(mktemp -d)" DOTSPEAK_MODELS="$HOME/Library/Application Support/Dotspeak/Models" build/Dotspeak.app/Contents/MacOS/Dotspeak --bench
+```
+
+Nothing is played and no microphone is used. Give it a folder after `--bench` to measure recordings of your own: every sound file in it with a `.txt` of the same name beside it is written down and compared with that text. `--out file.md` keeps the tables.
+
+A dictation spoken at the pace of speech for 21 seconds, with the key let go just after the last word, had its text 0.01 s later with Parakeet and Nano and 0.20 s later with Transcribe 2, where writing it all at the end takes 0.16 s, 0.26 s and 0.53 s. `--self-test engines` measures that.
 
 ## Models
 
 - Parakeet TDT 0.6B v3 is by NVIDIA, under CC BY 4.0. Its Core ML files are by FluidInference.
 - Transcribe 2 and Transcribe 2 Nano are by Cohere, under Apache 2.0. Their Core ML files were made for Dotspeak and are kept in [dotspeak-models](https://github.com/ysrdevs/dotspeak-models).
 - Spokenly Cleanup 1 is by Spokenly, under Apache 2.0. It is a fine-tune of Qwen3-0.6B-Base by Alibaba Cloud. Its Core ML files are Spokenly's own, fetched from [their repository](https://huggingface.co/spokenly/cleanup-1-coreml).
+- Speech recognition without a model, and Speak to edit, are macOS's own.
 
 ## Licence
 

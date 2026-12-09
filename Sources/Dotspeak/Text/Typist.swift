@@ -27,6 +27,9 @@ enum Typist {
     static var onPretendPaste: ((String) -> Void)?
     /// Debug: the character before a made-up cursor, for the space that goes before the text.
     static var pretendedBefore: Character?
+    /// Debug: the text before a made-up cursor, and the page a made-up browser shows.
+    static var pretendedText: String?
+    static var pretendedSite: String?
     /// How long the text stays on the clipboard before the old content is put back.
     static var putBack: TimeInterval = 0.6
 
@@ -45,7 +48,48 @@ enum Typist {
             copy(text)
             return .copied
         }
-        let whole = (needsSpace(before: text) ? " " : "") + text
+        paste((needsSpace(before: text) ? " " : "") + text)
+        return .typed
+    }
+
+    /// Puts text over what is selected, exactly as it is: no space is added before it.
+    @discardableResult
+    static func typeOver(_ text: String) -> Outcome {
+        guard !text.isEmpty else { return .copied }
+        guard Trust.granted, !secureInput else {
+            copy(text)
+            return .copied
+        }
+        paste(text)
+        return .typed
+    }
+
+    /// Debug: what a made-up app had changed, and to what.
+    static var onPretendReplace: ((String, String) -> Void)?
+
+    /// Puts `new` where `old` stands right before the cursor, where the app in front says that it does and
+    /// lets it be selected. False when that cannot be seen to be so: nothing is touched then.
+    static func replace(_ old: String, with new: String) -> Bool {
+        guard !old.isEmpty, !new.isEmpty else { return false }
+        if pretend {
+            guard Trust.granted, !secureInput, let before = pretendedText, before.hasSuffix(old) else { return false }
+            pretendedText = String(before.dropLast(old.count)) + new
+            onPretendReplace?(old, new)
+            return true
+        }
+        let count = (old as NSString).length
+        guard Trust.granted, !secureInput, let element = focused(), let range = selection(in: element), range.length == 0, range.location >= count,
+              text(in: element, CFRange(location: range.location - count, length: count)) == old else { return false }
+        var wanted = CFRange(location: range.location - count, length: count)
+        guard let value = AXValueCreate(.cfRange, &wanted),
+              AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value) == .success,
+              let now = selection(in: element), now.location == wanted.location, now.length == count else { return false }
+        paste(new)
+        return true
+    }
+
+    /// Pastes text over whatever is selected at the cursor.
+    private static func paste(_ whole: String) {
         // Several quick pastes share the clipboard from before the first one.
         let kept: Kept
         if let pendingRestore, pendingRestore.changeCount == board.changeCount {
@@ -70,7 +114,6 @@ enum Typist {
             guard board.changeCount == mine else { return }
             restore(pending.items)
         }
-        return .typed
     }
 
     /// Puts text on the clipboard to stay.
@@ -116,7 +159,7 @@ enum Typist {
     /// Whether a space belongs between what is before the cursor and the text.
     static func needsSpace(before text: String) -> Bool {
         guard Preferences.shared.spacesBefore, let first = text.first, !first.isWhitespace, !",.;:!?)]}…”’".contains(first) else { return false }
-        guard let before = pretend ? pretendedBefore : characterBeforeCursor() else { return false }
+        guard let before = pretend ? pretendedBefore ?? pretendedText?.last : textBeforeCursor(1)?.last else { return false }
         return needsSpace(after: before)
     }
 
@@ -124,25 +167,66 @@ enum Typist {
         !(character.isWhitespace || character.isNewline || "([{“‘/".contains(character))
     }
 
-    /// The character just before the cursor in the app in front, where that app says. Many do; some do not,
-    /// and then no space is added.
-    private static func characterBeforeCursor() -> Character? {
+    /// The element that has the keyboard in the app in front, where that app says.
+    private static func focused() -> AXUIElement? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
+        return (focused as! AXUIElement)
+    }
+
+    private static func selection(in element: AXUIElement) -> CFRange? {
         var selection: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
               let selection, CFGetTypeID(selection) == AXValueGetTypeID() else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(selection as! AXValue, .cfRange, &range), range.location > 0 else { return nil }
-        var before = CFRange(location: range.location - 1, length: 1)
-        guard let wanted = AXValueCreate(.cfRange, &before) else { return nil }
+        return AXValueGetValue(selection as! AXValue, .cfRange, &range) ? range : nil
+    }
+
+    private static func text(in element: AXUIElement, _ range: CFRange) -> String? {
+        var range = range
+        guard let wanted = AXValueCreate(.cfRange, &range) else { return nil }
         var text: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString, wanted, &text) == .success else { return nil }
-        return (text as? String)?.last
+        return text as? String
+    }
+
+    /// The last characters before the cursor in the app in front, where that app says. Many do; some do
+    /// not, and then no space is added and nothing is carried on. A password is never read.
+    static func textBeforeCursor(_ count: Int) -> String? {
+        if pretend { return pretendedText.map { String($0.suffix(count)) } ?? pretendedBefore.map { String($0) } }
+        guard Trust.granted, !secureInput, let element = focused(), let range = selection(in: element), range.location > 0 else { return nil }
+        let length = min(count, range.location)
+        return text(in: element, CFRange(location: range.location - length, length: length))
+    }
+
+    /// The text that is selected in the app in front, where that app says. Nil when nothing is.
+    static func selectedText() -> String? {
+        if pretend { return pretendedSelection }
+        guard Trust.granted, !secureInput, let element = focused() else { return nil }
+        var text: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextAttribute as CFString, &text) == .success, let text = text as? String, !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// Debug: the text a made-up app has selected.
+    static var pretendedSelection: String?
+
+    /// The host of the page a browser shows in its front window, where the browser says: "app.slack.com".
+    static func site(of app: NSRunningApplication?) -> String? {
+        if pretend { return pretendedSite }
+        guard Trust.granted, let app, let bundle = app.bundleIdentifier, Polish.browsers.contains(bundle) else { return nil }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.25)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success,
+              let window, CFGetTypeID(window) == AXUIElementGetTypeID() else { return nil }
+        var address: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXDocumentAttribute as CFString, &address) == .success,
+              let address = address as? String, let url = URL(string: address), url.scheme?.hasPrefix("http") == true else { return nil }
+        return url.host
     }
 
     // MARK: The key

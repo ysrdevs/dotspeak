@@ -15,6 +15,8 @@ struct Entry: Codable, Equatable, Identifiable {
     var words: Int
     /// Left on the clipboard and not typed.
     var copied = false
+    /// The text that was selected and changed as it was told to, when the dictation was an instruction.
+    var before: String?
 }
 
 /// The dictations that were written down, newest first, in one file in the app's own folder.
@@ -39,6 +41,14 @@ final class History {
         guard Preferences.shared.historyLimit > 0 else { return }
         entries.insert(entry, at: 0)
         trim(save: false)
+        save()
+    }
+
+    /// Keeps a dictation as it was put right by hand.
+    func replace(_ id: String, text: String) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].text = text
+        entries[index].words = Rules.wordCount(text)
         save()
     }
 

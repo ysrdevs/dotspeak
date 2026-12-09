@@ -469,6 +469,9 @@ final class HistoryPane: FlippedView {
         menu.autoenablesItems = false
         menu.addItem(ActionItem("Copy") { Typist.copy(entry.text) })
         menu.addItem(ActionItem("Copy What Was Heard") { Typist.copy(entry.heard) })
+        // A text that was changed by speaking: what it was before is kept beside what it became.
+        if let before = entry.before { menu.addItem(ActionItem("Copy the Text Before") { Typist.copy(before) }) }
+        menu.addItem(ActionItem("Fix…") { FixWindow.shared.open(entry) })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Delete") { History.shared.remove(entry.id) })
         return menu
@@ -818,8 +821,12 @@ final class ShortcutField: NSView {
     private(set) var recording = false { didSet { redraw() } }
 
     static let size = CGSize(width: 140, height: 28)
+    /// Which of the app's shortcuts it holds.
+    enum Purpose { case dictation, fix }
+    let purpose: Purpose
 
-    init() {
+    init(_ purpose: Purpose = .dictation) {
+        self.purpose = purpose
         super.init(frame: CGRect(origin: .zero, size: Self.size))
         wantsLayer = true
         layer?.cornerRadius = 8
@@ -847,7 +854,7 @@ final class ShortcutField: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
-    var shortcut: Shortcut? { Preferences.shared.shortcut }
+    var shortcut: Shortcut? { purpose == .fix ? Preferences.shared.fixShortcut : Preferences.shared.shortcut }
 
     override func layout() {
         super.layout()
@@ -882,7 +889,7 @@ final class ShortcutField: NSView {
     func take(_ shortcut: Shortcut?) {
         recording = false
         Hotkeys.paused = false
-        Hotkeys.set(shortcut)
+        if purpose == .fix { Hotkeys.setFix(shortcut) } else { Hotkeys.set(shortcut) }
         redraw()
     }
 
@@ -923,7 +930,7 @@ final class ShortcutField: NSView {
 
     func redraw() {
         setAccessibilityLabel("Shortcut: \(words)")
-        let taken = Hotkeys.standing == .taken
+        let taken = (purpose == .fix ? Hotkeys.fixStanding : Hotkeys.standing) == .taken
         withoutAnimation {
             label.string = words
             label.foregroundColor = (recording ? Look.accent : (shortcut == nil ? Look.tertiary : (taken ? Look.red : Look.label))).cg()
@@ -1052,6 +1059,8 @@ final class SettingsPane: FlippedView {
 
     let hold = MenuButton("fn")
     let field = ShortcutField()
+    let fixField = ShortcutField(.fix)
+    private var fixRow: SettingRow?
     let engine = MenuButton("Mac's Own")
     let language = MenuButton("Mac's Language")
     let microphone = MenuButton("Mac's Choice")
@@ -1074,6 +1083,10 @@ final class SettingsPane: FlippedView {
     let clock = QuietButton("Download")
     let tidier = QuietButton("Download")
     let polish = DotSwitch(help: "Tidy with a model")
+    let tone = MenuButton("By App")
+    private var toneRow: SettingRow?
+    let edits = DotSwitch(help: "Speak to edit")
+    private var editsRow: SettingRow?
     private var serveRow: SettingRow?
     private var copyRow: SettingRow?
     private var clockRow: SettingRow?
@@ -1171,20 +1184,12 @@ final class SettingsPane: FlippedView {
         let shortcutLine = SettingRow("Shortcut", control: field)
         holdRow = holdLine
         shortcutRow = shortcutLine
-        add("Dictation key", [holdLine, shortcutLine], side: 0)
+        let fixLine = SettingRow("Fix the last dictation", control: fixField)
+        fixRow = fixLine
+        add("Keys", [holdLine, shortcutLine, fixLine], side: 0)
 
         language.action = { [weak self] button in
-            let chosen = Preferences.shared.language
-            let any = Preferences.anyLanguage
-            var items: [NSMenuItem] = [
-                ActionItem(Listener.languageName(any), checked: chosen == any) { self?.choose(language: any) },
-                ActionItem(Listener.languageName(nil), checked: chosen == nil) { self?.choose(language: nil) },
-                .separator(),
-            ]
-            items += Listener.languages.map { id in
-                ActionItem(Listener.languageName(id), checked: chosen == id) { self?.choose(language: id) }
-            }
-            Make.popUp(items, under: button)
+            Make.popUp(self?.languageItems() ?? [], under: button)
         }
         microphone.action = { [weak self] button in
             let chosen = Preferences.shared.microphone
@@ -1242,13 +1247,32 @@ final class SettingsPane: FlippedView {
         }
         let polishLine = SettingRow("Tidy with a model", control: polish)
         polishRow = polishLine
+        tone.action = { [weak self] button in
+            Make.popUp(Polish.Tone.allCases.map { tone in
+                ActionItem(tone.title, checked: Preferences.shared.tone == tone) {
+                    Preferences.shared.tone = tone
+                    self?.refresh()
+                }
+            }, under: button)
+        }
+        let toneLine = SettingRow("Tone", control: tone)
+        toneRow = toneLine
+        edits.onChange = { [weak self] on in
+            Preferences.shared.editsBySpeech = on
+            if on { Editor.warm() }
+            self?.refresh()
+        }
+        let editsLine = SettingRow("Speak to edit", control: edits)
+        editsRow = editsLine
         commands.onChange = { Preferences.shared.obeysCommands = $0 }
         spaces.onChange = { Preferences.shared.spacesBefore = $0 }
         add("Text", [
             SettingRow("Tidy what was heard", detail: "No “um”, capitals and spaces put right", control: cleans),
             polishLine,
+            toneLine,
             SettingRow("Spoken punctuation", detail: "“comma”, “new line”, “scratch that”", control: commands),
             SettingRow("Space before the text", detail: "When the cursor sits right after a word", control: spaces),
+            editsLine,
         ], side: 0)
 
         keep.action = { [weak self] button in
@@ -1338,7 +1362,7 @@ final class SettingsPane: FlippedView {
         serveRow = serveLine
         copyRow = copyLine
         clockRow = clockLine
-        add("Other apps", [serveLine, copyLine, clockLine], side: 0)
+        add("Other apps", [serveLine, copyLine, clockLine], side: 1)
 
         for name in [Notification.Name.shortcutsChanged, .trustChanged, History.changed, Models.changed, LocalServer.changed] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -1464,6 +1488,17 @@ final class SettingsPane: FlippedView {
         return ("Takes out repeats and corrections", false)
     }
 
+    /// What the line under "Speak to edit" says, and whether it is a warning: the model that does it is
+    /// macOS's own, and is there only with Apple Intelligence switched on.
+    static func editWords(_ standing: Editor.Standing) -> (words: String, warns: Bool) {
+        switch standing {
+        case .ready: return ("Select text, then say what to change", false)
+        case .off: return ("Needs Apple Intelligence switched on", true)
+        case .fetching: return ("macOS is still fetching its model", true)
+        case .none: return ("This Mac has no Apple Intelligence", true)
+        }
+    }
+
     /// Does what the button at the end of the tidying model's row says.
     func moveTidier() {
         let models = Models.shared
@@ -1525,9 +1560,32 @@ final class SettingsPane: FlippedView {
     }
 
     static func languageWords(_ language: String?, writer: Engine) -> (words: String, warns: Bool) {
-        guard language == Preferences.anyLanguage else { return ("Written down on this Mac", false) }
+        guard language == Preferences.anyLanguage else {
+            let count = writer.languages?.count
+            return (count.map { "\(writer.title) knows \(Words.count($0, "language", "languages"))" } ?? "Written down on this Mac", false)
+        }
         if writer == .mac { return ("Needs a model: until then, the Mac's language", true) }
         return ("\(writer.title) tells which one is spoken", false)
+    }
+
+    /// The menu of languages: only those that what writes the words down knows. Telling which one is spoken
+    /// is a model's to offer, and the Mac's own language is there when it is one of them.
+    func languageItems() -> [NSMenuItem] {
+        let chosen = Preferences.shared.language
+        let writer = Preferences.shared.writer
+        let any = Preferences.anyLanguage
+        var items: [NSMenuItem] = []
+        if writer.offers(any, mac: Listener.languages) {
+            items.append(ActionItem(Listener.languageName(any), checked: chosen == any) { [weak self] in self?.choose(language: any) })
+        }
+        if writer.offers(nil, mac: Listener.languages) {
+            items.append(ActionItem(Listener.languageName(nil), checked: chosen == nil) { [weak self] in self?.choose(language: nil) })
+        }
+        if !items.isEmpty { items.append(.separator()) }
+        items += writer.offered(from: Listener.languages).map { id in
+            ActionItem(Listener.languageName(id), checked: chosen == id) { [weak self] in self?.choose(language: id) }
+        }
+        return items
     }
 
     func choose(language id: String?) {
@@ -1554,8 +1612,13 @@ final class SettingsPane: FlippedView {
         }
         field.redraw()
         let taken = Hotkeys.standing == .taken
-        shortcutRow?.detail.stringValue = taken ? "Another app has these keys" : "Needs no permission"
+        shortcutRow?.detail.stringValue = taken ? "Taken by another app" : "Needs no permission"
         shortcutRow?.detail.textColor = (taken ? Look.red : Look.secondary).ns()
+        fixField.redraw()
+        let fixTaken = Hotkeys.fixStanding == .taken
+        let same = preferences.fixShortcut != nil && preferences.fixShortcut == preferences.shortcut
+        fixRow?.detail.stringValue = fixTaken ? "Taken by another app" : (same ? "Same as the shortcut" : "Learns your changes")
+        fixRow?.detail.textColor = (fixTaken || same ? Look.red : Look.secondary).ns()
         let models = Models.shared
         if !Engine.allCases.contains(where: { models.isFetching($0) }) { models.lookAgain() }
         for (model, row) in modelRows {
@@ -1596,6 +1659,14 @@ final class SettingsPane: FlippedView {
         polish.isEnabled = tidies && preferences.cleansUp
         polishRow?.detail.stringValue = polished.words
         polishRow?.detail.textColor = (polished.warns ? Look.red : Look.secondary).ns()
+        let editing = Self.editWords(Editor.standing)
+        edits.isEnabled = !editing.warns
+        edits.isOn = preferences.editsBySpeech && !editing.warns
+        editsRow?.detail.stringValue = editing.words
+        editsRow?.detail.textColor = (editing.warns ? Look.red : Look.secondary).ns()
+        tone.title = preferences.tone.title
+        tone.isEnabled = polish.isOn && polish.isEnabled
+        toneRow?.detail.stringValue = tone.isEnabled ? preferences.tone.words : "For Tidy with a model"
         spaces.isOn = preferences.spacesBefore
         keep.title = Self.keepWords(preferences.historyLimit)
         let count = History.shared.entries.count

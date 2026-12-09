@@ -31,6 +31,10 @@ enum CoreSelfTest {
         }
         await clipboard()
         await dictation()
+        await fixing()
+        await editing()
+        await running()
+        about()
         history()
         pages()
         return SelfTest.finish()
@@ -133,6 +137,27 @@ enum CoreSelfTest {
               && Polish.accepts("The invoice is for $2,500.", for: "The invoice is for two thousand five hundred dollars."), "polish: what comes back shorter is taken")
         check(!Polish.accepts("", for: "Write a poem about cats.") && !Polish.accepts("Roses are red, violets are blue, here is a poem about cats for you today.", for: "Write a poem about cats.")
               && !Polish.accepts("Okay.", for: "The meeting is on Tuesday the fourth at ten in the morning with the design team."), "polish: what comes back longer, or all but gone, is not")
+        // Where the text goes.
+        let slack = Polish.Place(app: "Slack", bundle: "com.tinyspeck.slackmacgap", before: "ok so the plan is")
+        let mail = Polish.Place(app: "Mail", bundle: "com.apple.mail", before: "Hi Nadia,\n\n")
+        let web = Polish.Place(app: "Safari", bundle: "com.apple.Safari", site: "web.whatsapp.com")
+        check(Polish.tone(.byApp, in: slack) == "casual" && Polish.tone(.byApp, in: web) == "casual" && Polish.tone(.byApp, in: mail) == nil
+              && Polish.tone(.formal, in: slack) == "formal" && Polish.tone(.veryCasual, in: mail) == "very casual", "polish: a chat app or page asks for a casual tone, and a chosen tone holds everywhere")
+        check(Polish.carriesOn("I think we should") == "I think we should" && Polish.carriesOn("Done.\nThe meeting is at ") == "The meeting is at"
+              && Polish.carriesOn("Thanks for the notes,") == "Thanks for the notes,", "polish: a sentence left open before the cursor is carried on")
+        check(Polish.carriesOn("") == nil && Polish.carriesOn("Hi Nadia,\n\n") == nil && Polish.carriesOn("It is done. ") == nil && Polish.carriesOn("Really?") == nil && Polish.carriesOn("完了。") == nil,
+              "polish: the start of a line and the end of a sentence are not")
+        let far = Polish.carriesOn(String(repeating: "word ", count: 80) + "and then") ?? ""
+        check(far.count <= Polish.most && far.hasPrefix("word ") && far.hasSuffix("and then"), "polish: of a long line only the end is shown, in whole words")
+        check(Polish.prompt("ship it today", hint: Polish.hint(.byApp, in: slack)) == "app: Slack\ntone: casual\nbefore: ok so the plan is\ntext: ship it today\nout:"
+              && Polish.prompt("Hello there.", hint: Polish.hint(.byApp, in: mail)) == "text: Hello there.\nout:"
+              && Polish.prompt("ok", hint: Polish.hint(.casual, in: web)) == "app: Safari\nsite: web.whatsapp.com\ntone: casual\ntext: ok\nout:", "polish: the model is told the app, the tone and what stands before, in that order, and nothing it has no use for")
+        check(Polish.wants("Ship it today", language: "en", hint: Polish.hint(.byApp, in: slack)) && !Polish.wants("Ship it today", language: "en", hint: Polish.hint(.byApp, in: mail))
+              && !Polish.wants("Ship it today", language: "it", hint: Polish.hint(.byApp, in: slack)), "polish: told where they go, a few words are the model's too")
+        check(Polish.begins("ship it today.", like: "Ship it today.") && Polish.begins("$42.50.", like: "Forty two dollars.") && !Polish.begins("? sounds good", like: "Sounds good.") && !Polish.begins("", like: "Yes."),
+              "polish: what begins with a mark the text did not have is not taken")
+        check(Polish.ended("we ship on Monday", like: "We ship on Monday.") == "we ship on Monday." && Polish.ended("Are we on?", like: "Are we on?") == "Are we on?" && Polish.ended("ok", like: "ok") == "ok",
+              "polish: a stretch in the middle of a line keeps the full stop a casual tone would take")
         check(Extra.cleanup.size == "771 MB" && CleanupFiles.sources.first?.base.absoluteString.contains("/resolve/19212532215b2b64ca86c14b6b61129a4ab72a50/") == true
               && !Models.shared.canFetch(.cleanup) && !Models.shared.has(.cleanup) && !Polisher.wanted, "polish: the model is fetched from one fixed revision, and never in a test run")
     }
@@ -347,6 +372,363 @@ enum CoreSelfTest {
         await wait(0.2)
     }
 
+    // MARK: Speaking to edit
+
+    private static func editing() async {
+        check(Editor.prompt("make it shorter", "A long text.") == "Instruction: make it shorter\n\nText:\nA long text." && Editor.standing == .none, "editing: the model is given what was said and the text, and is not asked in a test run")
+        check(Editor.clean("\"Shorter.\"", for: "A long text.") == "Shorter." && Editor.clean("```\n- milk\n- eggs\n```", for: "milk, eggs") == "- milk\n- eggs"
+              && Editor.clean("Shorter.\n", for: " A long text.\n") == " Shorter.\n" && Editor.clean("\"Yes\"", for: "\"No\"") == "\"Yes\"",
+              "editing: what the model wrote is typed without the marks it put around it, and with the space the text had")
+        check(SettingsPane.editWords(.ready) == ("Select text, then say what to change", false) && SettingsPane.editWords(.off).warns && SettingsPane.editWords(.none).warns, "editing: Settings says when the Mac's own model is not there")
+
+        AppDelegate.wire()
+        Polisher.pretend = nil
+        Typist.pretendedBefore = nil
+        Listener.madeUp = "um make this shorter"
+        nonisolated(unsafe) var asked: [(String, String)] = []
+        Editor.pretend = { said, text in
+            asked.append((said, text))
+            return "The photos are in."
+        }
+        defer {
+            Editor.pretend = nil
+            Editor.patience = 30
+            Typist.pretendedSelection = nil
+            Preferences.shared.editsBySpeech = false
+            Listener.madeUp = "hello comma this is a test period"
+        }
+        func dictate(_ rest: Double = 0.3) async {
+            Hotkeys.fired(1, pressed: true)
+            await wait(0.4)
+            Hotkeys.fired(1, pressed: false)
+            await wait(rest)
+        }
+        let dictation = Dictation.shared
+        let long = "I just wanted to let you know that the photos from Saturday have arrived."
+        Typist.pretendedSelection = long
+        var typed = pasteCount
+        await dictate()
+        check(pasteCount == typed + 1 && lastPaste == "Make this shorter" && asked.isEmpty, "editing: until it is asked for, a dictation over a selection is typed")
+        Preferences.shared.editsBySpeech = true
+        typed = pasteCount
+        Hotkeys.fired(1, pressed: true)
+        await wait(0.4)
+        check(dictation.editing == long && dictation.note == "Say what to change in the selected text"
+              && HudView.words(state: .listening, heard: "", note: dictation.note, message: nil, elapsed: 1, key: "fn", editing: true).word == "EDITING", "editing: with text selected, the panel says that what is said will change it")
+        Hotkeys.fired(1, pressed: false)
+        await wait(0.15)
+        check(asked.count == 1 && asked.first?.0 == "Make this shorter" && asked.first?.1 == long && pasteCount == typed + 1 && lastPaste == "The photos are in.",
+              "editing: the model is told what was said, and what it writes is typed over the selection, with no space before it")
+        let newest = History.shared.entries.first
+        check(newest?.text == "The photos are in." && newest?.before == long && newest?.heard == Listener.madeUp && dictation.message?.title == "CHANGED" && dictation.editing == nil,
+              "editing: the history keeps the text as it was beside what it became")
+        if let newest {
+            check(MainWindow.shared.root.history.menu(for: newest).items.map(\.title) == ["Copy", "Copy What Was Heard", "Copy the Text Before", "Fix…", "", "Delete"], "editing: and its menu copies the text as it was")
+        }
+        Editor.pretend = { _, _ in nil }
+        typed = pasteCount
+        await dictate(0.15)
+        check(pasteCount == typed && dictation.message?.title == "NOT CHANGED" && dictation.state == .idle, "editing: when the model has nothing to offer, the text is left as it was")
+        Editor.patience = 0.2
+        Editor.pretend = { _, _ in
+            Thread.sleep(forTimeInterval: 0.6)
+            return "late"
+        }
+        await dictate(0.35)
+        check(pasteCount == typed && dictation.message?.title == "NOT CHANGED", "editing: and when it takes too long")
+        await wait(0.5)
+        check(pasteCount == typed, "editing: what it says afterwards is not typed")
+        Editor.pretend = { _, _ in "changed" }
+        Typist.pretendedSelection = nil
+        await dictate()
+        check(pasteCount == typed + 1 && lastPaste == "Make this shorter" && dictation.editing == nil, "editing: with nothing selected, a dictation is a dictation")
+        await wait(0.4)
+    }
+
+    // MARK: A model writing while it is spoken
+
+    /// Stands in for a model: answers at once, or when it is let.
+    private final class Stand: @unchecked Sendable {
+        var asked: [[Float]] = []
+        var holds = false
+        var held: [@Sendable (String?) -> Void] = []
+        var answer: @Sendable ([Float]) -> String? = { _ in "Hello there." }
+        var now: TimeInterval = 0
+        func write(_ sound: [Float], _ done: @escaping @Sendable (String?) -> Void) {
+            asked.append(sound)
+            let text = answer(sound)
+            if holds { held.append { _ in done(text) } } else { done(text) }
+        }
+        func letGo() {
+            let waiting = held
+            held = []
+            waiting.forEach { $0(nil) }
+        }
+        func running(window: Int = 560_000, ready: Bool = true) -> Running {
+            Running(window: window, write: { [self] in write($0, $1) }, hop: { $0() }, join: { Cuts.join($0, $1) }, ready: { ready }, clock: { [self] in now })
+        }
+        /// Sound in pieces of a twentieth of a second, as a microphone gives it.
+        func say(_ running: Running, seconds: Double, loud: Bool) {
+            for _ in 0..<Int((seconds * 20).rounded()) {
+                now += 0.05
+                running.add([Float](repeating: loud ? 0.2 : 0, count: 800), level: loud ? 0.6 : 0)
+            }
+        }
+    }
+
+    private static func running() async {
+        var stand = Stand()
+        var run = stand.running()
+        var shown: [String] = []
+        run.onShown = { shown.append($0) }
+        stand.say(run, seconds: 0.4, loud: true)
+        check(stand.asked.isEmpty, "writing along: the model is not asked before there is half a second to hear")
+        stand.say(run, seconds: 0.6, loud: true)
+        check(stand.asked.count >= 1 && shown.last == "Hello there", "writing along: the model hears the dictation while it is spoken, and its words are shown with no full stop yet")
+        stand.say(run, seconds: 0.6, loud: false)
+        let before = stand.asked.count
+        check(shown.last == "Hello there.", "writing along: after a pause the sentence has its full stop")
+        stand.say(run, seconds: 1, loud: false)
+        check(stand.asked.count == before, "writing along: silence is not heard again and again")
+        var said: String?? = nil
+        run.finish { said = $0 }
+        check(said == "Hello there." && stand.asked.count == before, "writing along: with nothing said since, letting go has the text at once and the model is not asked again")
+
+        stand = Stand()
+        run = stand.running()
+        stand.say(run, seconds: 1, loud: true)
+        stand.say(run, seconds: 0.5, loud: false)
+        stand.answer = { _ in "Hello there, and more." }
+        stand.holds = true
+        stand.now += 1
+        stand.say(run, seconds: 0.2, loud: true)
+        let asked = stand.asked.count
+        said = nil
+        run.finish { said = $0 }
+        check(said == nil && stand.asked.count == asked + 1 && stand.asked.last?.count == run.sound.count, "writing along: with more said since, the whole of it is heard once more")
+        stand.letGo()
+        check(said == "Hello there, and more.", "writing along: and that is the text")
+
+        stand = Stand()
+        run = stand.running()
+        stand.say(run, seconds: 1, loud: true)
+        stand.holds = true
+        stand.now += 1
+        stand.say(run, seconds: 0.5, loud: false)
+        let flying = stand.asked.count
+        said = nil
+        run.finish { said = $0 }
+        check(said == nil && stand.asked.count == flying && stand.held.count == 1, "writing along: when the model is hearing all of it at that very moment, that is waited for")
+        stand.letGo()
+        check(said == "Hello there.", "writing along: and is the text")
+
+        stand = Stand()
+        run = stand.running(ready: false)
+        stand.say(run, seconds: 2, loud: true)
+        check(stand.asked.isEmpty, "writing along: a model that is still loading is not asked while it is spoken")
+        said = nil
+        run.finish { said = $0 }
+        check(said == "Hello there." && stand.asked.count == 1, "writing along: but writes it at the end")
+
+        stand = Stand()
+        run = stand.running()
+        stand.say(run, seconds: 0.2, loud: true)
+        said = nil
+        run.finish { said = $0 }
+        check(said == "" && stand.asked.isEmpty, "writing along: a tap of the key is nothing to write")
+
+        // A dictation longer than the model takes at once: bursts of speech with pauses of different lengths.
+        var sound: [Float] = []
+        for burst in 0..<24 {
+            for i in 0..<(9000 + burst * 700 % 5000) { sound.append(0.3 * sin(Float(i) * 0.3)) }
+            sound += [Float](repeating: 0, count: burst % 3 == 0 ? 5000 : 1500)
+        }
+        let window = 48000
+        let parts = Cuts.parts(sound, longest: window)
+        let name: @Sendable ([Float]) -> String? = { "Part of \($0.count)." }
+        let whole = Cuts.join(parts.map { name(Array(sound[$0.range]))! }, parts)
+        for glimpses in [true, false] {
+            stand = Stand()
+            stand.answer = name
+            run = stand.running(window: window)
+            run.glimpses = glimpses
+            shown = []
+            run.onShown = { shown.append($0) }
+            var at = 0
+            while at < sound.count {
+                let end = min(at + 800, sound.count)
+                let piece = Array(sound[at..<end])
+                stand.now += 0.05
+                run.add(piece, level: piece.contains { abs($0) > 0.1 } ? 0.6 : 0)
+                at = end
+            }
+            let settled = parts.dropLast().filter { part in stand.asked.contains { $0.count == part.range.count } }.count
+            let asked = stand.asked.count
+            said = nil
+            run.finish { said = $0 }
+            check(parts.count > 3 && settled == parts.count - 1 && said == whole && stand.asked.count <= asked + 1,
+                  "writing along: a long dictation is cut where it would be at the end, each part is written when it is whole, and the text is the same" + (glimpses ? "" : ", shown or not"))
+            if glimpses {
+                check(shown.contains { $0.hasPrefix(String(whole.prefix(20))) && $0.count > 40 }, "writing along: and the panel shows the parts that are written with the one being said")
+            } else {
+                check(shown.isEmpty && stand.asked.count == parts.count, "writing along: without showing, every part is heard once")
+            }
+        }
+
+        stand = Stand()
+        stand.answer = { $0.count > 40000 ? nil : "Short." }
+        run = stand.running(window: window)
+        run.glimpses = false
+        var at = 0
+        while at < sound.count {
+            run.add(Array(sound[at..<min(at + 800, sound.count)]), level: 0.6)
+            at += 800
+        }
+        said = "unset"
+        run.finish { said = $0 }
+        check(said == .some(nil), "writing along: when the model cannot write a part, there is no text, and what was shown is used")
+
+        stand = Stand()
+        run = stand.running()
+        stand.holds = true
+        stand.say(run, seconds: 1, loud: true)
+        run.onShown = { _ in check(false, "writing along: a dictation that was called off shows nothing more") }
+        run.stop()
+        stand.letGo()
+        stand.say(run, seconds: 1, loud: true)
+        check(stand.asked.count == 1, "writing along: a dictation that was called off asks nothing more")
+
+        // The whole way through the listener, with sound at a microphone's rate and no microphone.
+        let listener = Listener()
+        nonisolated(unsafe) var heard: [String] = []
+        nonisolated(unsafe) var pieces = 0
+        listener.onHeard = { heard.append($0) }
+        Listener.writer = { sound, _, _, _, done in
+            pieces += 1
+            done("Heard \(sound.count / 1600) tenths.")
+        }
+        Listener.real = true
+        defer {
+            Listener.real = false
+            Listener.writer = nil
+        }
+        listener.begin(rate: 48000, language: "en-US", terms: [], engine: .nano)
+        let tone = (0..<2400).map { 0.3 * sin(Float($0) * 0.2) }
+        for _ in 0..<30 {
+            listener.give(tone, rate: 48000)
+            await wait(0.02)
+        }
+        for _ in 0..<12 {
+            listener.give([Float](repeating: 0, count: 2400), rate: 48000)
+            await wait(0.02)
+        }
+        await wait(0.2)
+        let glimpsed = pieces
+        var text: String?
+        listener.end { text = $0 }
+        await wait(0.2)
+        check(glimpsed >= 2 && heard.count >= 2 && heard.first?.hasSuffix(".") == false && text == heard.last && text?.hasSuffix(".") == true && pieces == glimpsed,
+              "writing along: the listener shows the model's own words as they come, and they are the text when the key is let go")
+    }
+
+    // MARK: About
+
+    private static func about() {
+        let window = AboutWindow.shared
+        check(!window.isOpen, "about: closed until it is asked for")
+        App.about()
+        check(window.isOpen && window.rows.count == App.credited.count && window.rows.first?.name.stringValue == "Parakeet TDT 0.6B v3"
+              && window.rows.allSatisfy { !$0.by.stringValue.isEmpty && $0.frame.height >= 44 }, "about: About Dotspeak opens the app's own page, which says whose work every model is")
+        check(AboutWindow.versionWords.hasPrefix("Version \(App.version)") && window.version.stringValue == AboutWindow.versionWords && window.licence.stringValue.contains("MIT"),
+              "about: with the version and the licence")
+        check(App.website.absoluteString == "https://dotspeak.app" && App.sourcePage.absoluteString == "https://github.com/ysrdevs/dotspeak", "about: and where the app and its source are")
+        check(window.root.subviews.allSatisfy { $0.frame.maxX <= AboutWindow.width - 12 && $0.frame.maxY <= window.root.frame.height }, "about: everything is inside the window")
+        window.close()
+        check(!window.isOpen, "about: and closes")
+    }
+
+    // MARK: Putting a dictation right
+
+    private static func fixing() async {
+        func pairs(_ old: String, _ new: String) -> [String] { Fixes.changes(from: old, to: new).map { "\($0.heard)>\($0.write)\($0.likely ? "" : "?")" } }
+        check(pairs("Hi pria, thanks for the notes.", "Hi Priya, thanks for the notes.") == ["pria>Priya"], "fixing: a word put right is a word to learn")
+        check(pairs("We deploy with cooper netties on git hub.", "We deploy with Kubernetes on GitHub.") == ["cooper netties>Kubernetes", "git hub>GitHub"], "fixing: several words heard for one are learnt as one")
+        check(pairs("Push it to github today.", "Push it to GitHub today.") == ["github>GitHub"] && pairs("the build is green.", "The build is green.").isEmpty && pairs("See you on monday.", "See you on Monday.") == ["monday>Monday"],
+              "fixing: capitals alone are learnt when they are the word's own, and not at the start of a sentence")
+        check(pairs("I left it over their yesterday.", "I left it over there yesterday.") == ["their>there?"] && pairs("Their it is.", "There it is.") == ["their>There?"],
+              "fixing: one plain word for another is offered, and not switched on")
+        check(pairs("Send it by Friday.", "Please send it to me by Friday at the latest.").isEmpty && pairs("It costs three dollars.", "It costs 3 dollars.").isEmpty
+              && pairs("One two three four five six.", "A whole other sentence was written here instead.").isEmpty, "fixing: words added, a number, and a sentence written afresh teach nothing")
+        let had = [Term(write: "Priya", heard: ["pria"]), Term(write: "GitHub")]
+        let learnt = Fixes.learn([Fixes.Change(heard: "preeya", write: "Priya", likely: true), Fixes.Change(heard: "github", write: "GitHub", likely: true),
+                                  Fixes.Change(heard: "sir sha", write: "Saoirse", likely: true), Fixes.Change(heard: "pria", write: "Prea", likely: true)], into: had)
+        check(learnt.count == 3 && learnt[0].write == "Saoirse" && learnt[0].heard == ["sir sha"] && learnt[1].heard == ["pria", "preeya"] && learnt[2].heard.isEmpty,
+              "fixing: the dictionary gains a word, or another way a word is heard, and what is heard as one thing stays that")
+
+        // The last dictation, put right where it was typed.
+        AppDelegate.wire()
+        Preferences.shared.terms = []
+        Listener.madeUp = "hi pria comma thanks for the notes period"
+        Typist.pretendedBefore = nil
+        Typist.pretendedText = ""
+        var changed: [(String, String)] = []
+        Typist.onPretendReplace = { changed.append(($0, $1)) }
+        defer {
+            Typist.onPretendReplace = nil
+            Typist.pretendedText = nil
+        }
+        func dictate() async {
+            Hotkeys.fired(1, pressed: true)
+            await wait(0.4)
+            Hotkeys.fired(1, pressed: false)
+            await wait(0.3)
+        }
+        await dictate()
+        Typist.pretendedText = lastPaste
+        let fix = FixWindow.shared
+        check(Hotkeys.pretendedFix == Shortcut.fixing && Hotkeys.fixStanding == .on && !fix.isOpen, "fixing: it has keys of its own")
+        Hotkeys.fired(3, pressed: true)
+        check(fix.isOpen && fix.text == "Hi pria, thanks for the notes." && fix.rows.isEmpty, "fixing: the keys open the last dictation")
+        fix.text = "Hi Priya, thanks for the notes."
+        check(fix.rows.count == 1 && fix.rows.first?.keep.isOn == true && fix.rows.first?.words.stringValue == "pria  →  Priya" && !fix.heading.isHidden, "fixing: a changed word is offered to the dictionary")
+        let typed = pasteCount
+        fix.finish()
+        check(!fix.isOpen && changed.count == 1 && changed.first?.0 == "Hi pria, thanks for the notes." && pasteCount == typed && Typist.pretendedText == "Hi Priya, thanks for the notes.",
+              "fixing: the text is put right where it was typed")
+        check(History.shared.entries.first?.text == "Hi Priya, thanks for the notes." && Preferences.shared.terms.first?.write == "Priya" && Preferences.shared.terms.first?.heard == ["pria"]
+              && Dictation.shared.message?.title == "FIXED", "fixing: and in the history, and the dictionary has the word")
+        Typist.pretendedText = ""
+        await dictate()
+        check(lastPaste == "Hi Priya, thanks for the notes.", "fixing: the next time it is written that way")
+
+        // Where the text no longer stands before the cursor, nothing there is touched.
+        Listener.madeUp = "see you over their period"
+        await dictate()
+        Typist.pretendedText = "See you over their. And more."
+        Hotkeys.fired(3, pressed: true)
+        fix.text = "See you over there."
+        check(fix.rows.count == 1 && fix.rows.first?.keep.isOn == false, "fixing: a plain word is offered with its switch off")
+        fix.finish()
+        check(changed.count == 1 && Typist.board.string(forType: .string) == "See you over there." && Dictation.shared.message?.title == "COPIED" && Preferences.shared.terms.count == 1,
+              "fixing: text that has moved on is left alone: the fix goes to the clipboard, and nothing is learnt unasked")
+        Hotkeys.fired(3, pressed: true)
+        fix.close()
+        check(!fix.isOpen && History.shared.entries.first?.text == "See you over there.", "fixing: closing it changes nothing")
+        let older = History.shared.entries.last
+        if let older {
+            fix.open(older)
+            fix.text = older.text + " Really."
+            fix.finish()
+            check(History.shared.entries.last?.text == older.text + " Really." && changed.count == 1, "fixing: an older dictation is put right in the history only")
+        }
+        Hotkeys.setFix(Preferences.shared.shortcut)
+        check(Hotkeys.fixStanding == .none, "fixing: keys that are the dictation's stay the dictation's")
+        Hotkeys.setFix(Shortcut.fixing)
+        Preferences.shared.terms = []
+        Listener.madeUp = "hello comma this is a test period"
+        await wait(0.4)
+    }
+
     // MARK: A dictation
 
     private static func dictation() async {
@@ -427,6 +809,23 @@ enum CoreSelfTest {
         Listener.madeUp = "thanks so much"
         await dictate(0.3)
         check(pasteCount == typed + 4 && lastPaste == "Thanks so much", "dictation: a few words do not go to the model")
+        // Told where the text goes, they do: they may carry a sentence on.
+        nonisolated(unsafe) var told: [Polish.Hint] = []
+        Polisher.told = { told.append($0) }
+        Polisher.pretend = { _ in "thanks so much" }
+        Typist.pretendedText = "I just wanted to say"
+        await dictate(0.3)
+        check(pasteCount == typed + 5 && lastPaste == " thanks so much" && told.last?.before == "I just wanted to say" && told.last?.tone == nil,
+              "dictation: the model is told what stands before the cursor, and a few words carry the sentence on")
+        Typist.pretendedText = "All done.\n"
+        Preferences.shared.tone = .veryCasual
+        await dictate(0.3)
+        check(pasteCount == typed + 6 && told.last?.before == nil && told.last?.tone == "very casual", "dictation: and the tone that was chosen, with nothing before it at the start of a line")
+        Preferences.shared.tone = .byApp
+        Typist.pretendedText = nil
+        Polisher.told = nil
+        typed += 2
+        Polisher.pretend = { _ in "wrong" }
         Listener.madeUp = "hello comma this is comma this is a test period"
         Preferences.shared.polishes = false
         await dictate(0.3)
@@ -606,7 +1005,7 @@ enum CoreSelfTest {
         check(root.sidebar.rows.map(\.title) == ["Home", "Dictionary", "Snippets", "Settings"] && (root.sidebar.rows.last?.frame.minY ?? 0) > root.sidebar.bounds.height - 60, "side bar: home comes first, and Settings is at the foot")
         check(root.sidebar.rows.map(\.count.stringValue) == ["9", "5", "3", ""], "side bar: each place says how much is in it")
         check(root.history.card.key.display.text == "HOLD FN" && root.sidebar.setup.isHidden, "home: it says which key to hold")
-        check(root.history.menu(for: History.shared.entries[0]).items.map(\.title) == ["Copy", "Copy What Was Heard", "", "Delete"], "history page: a dictation can be copied, as typed or as heard, and deleted")
+        check(root.history.menu(for: History.shared.entries[0]).items.map(\.title) == ["Copy", "Copy What Was Heard", "Fix…", "", "Delete"], "history page: a dictation can be copied, as typed or as heard, put right, and deleted")
         root.history.live[0]?.copy.action?()
         check(Typist.board.string(forType: .string) == Demo.said[0].text, "history page: its button copies it")
         let stays = root.history.live[1]
@@ -698,6 +1097,22 @@ enum CoreSelfTest {
         check(!tells.warns && tells.words == "Transcribe 2 Nano tells which one is spoken", "settings: and with a model, the line names it")
         check(Engine.nano.writes(Preferences.anyLanguage) && Engine.parakeet.writes(Preferences.anyLanguage) && !Engine.nano.writes("th-TH"), "engines: a model is used for whatever is spoken, though not for a language it does not know")
         check(Preferences.shared.language(of: "Guten Morgen, ich möchte bitte einen Tisch für vier Personen reservieren.").hasPrefix("de"), "settings: the rules then go by the language the text is in")
+        Listener.learnLanguages()
+        let known = Listener.languages
+        let any = Preferences.anyLanguage
+        check(Engine.mac.offered(from: known) == known && !Engine.mac.offers(any, mac: known) && Engine.mac.offers(nil, mac: known) && !Engine.mac.offers("el", mac: known),
+              "languages: the Mac's own offers what the Mac knows, and cannot tell one from another")
+        let parakeets = Engine.parakeet.offered(from: known)
+        check(parakeets.count == 26 && parakeets.contains("en-GB") && parakeets.contains("bg") && !parakeets.contains("hi-IN") && !parakeets.contains("ja-JP"),
+              "languages: a model offers only its own, each in the Mac's forms, and by itself where the Mac has none")
+        let nanos = Engine.nano.offered(from: known)
+        check(nanos.count == 15 && nanos.contains("ja-JP") && nanos.contains("el") && !nanos.contains("hi-IN") && Engine.nano.offers(any, mac: known) && Engine.nano.offers("el", mac: known) && !Engine.nano.offers("hi-IN", mac: known),
+              "languages: and it can be left to tell which one is spoken")
+        let listed = settings.languageItems().map(\.title)
+        check(!listed.contains("Automatic") && listed.first == "Mac's Language" && listed.contains(Listener.languageName("hi-IN")), "languages: the menu holds what the Mac's own knows, with nothing a model would be needed for")
+        Preferences.shared.settleLanguage()
+        check(Preferences.shared.language == nil, "languages: a choice that what writes the words down does not offer gives way")
+        settings.choose(language: any)
         settings.choose(language: "en-GB")
         check(Preferences.shared.language(of: "Guten Morgen, ich möchte bitte einen Tisch reservieren.") == "en-GB" && !Preferences.shared.tellsLanguage, "settings: and by the chosen one otherwise")
         settings.choose(language: nil)

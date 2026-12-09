@@ -207,6 +207,45 @@ enum EngineSelfTest {
             check(problem == nil && kept(short, in: said ?? "") >= 0.9, "\(name): a dictation heard at 48 kHz comes back written down by the model")
             check(Scribes.shared.isReady(engine), "\(name): and stays loaded for the next one")
 
+            // The same as it is spoken: the sound comes in at the pace of speech, and the model writes along.
+            // It ends as a dictation does: a sentence is finished, and the key is let go a moment later.
+            var spoken = Array(whole.prefix(22 * 16000))
+            if let last = (0..<(spoken.count / 800)).last(where: { piece in spoken[(piece * 800)..<(piece * 800 + 800)].allSatisfy { abs($0) < 0.003 } }) {
+                spoken = Array(spoken.prefix(last * 800)) + [Float](repeating: 0, count: 6400)
+            }
+            let asked = Date()
+            let atOnce: String? = await withCheckedContinuation { done in
+                Scribes.shared.write(spoken, with: engine, language: "en-US", tidy: true) { done.resume(returning: $0) }
+            }
+            let once = Date().timeIntervalSince(asked)
+            Listener.real = true
+            Listener.showsWords = false
+            let along = Listener()
+            nonisolated(unsafe) var shown: [String] = []
+            along.onHeard = { shown.append($0) }
+            along.begin(rate: 16000, language: "en-US", terms: [], engine: engine)
+            var given = 0
+            let start = Date()
+            while given < spoken.count {
+                let end = min(given + 800, spoken.count)
+                along.give(Array(spoken[given..<end]), rate: 16000)
+                given = end
+                let due = start.addingTimeInterval(Double(given) / 16000)
+                if due > Date() { try? await Task.sleep(nanoseconds: UInt64(due.timeIntervalSinceNow * 1_000_000_000)) }
+            }
+            let let_go = Date()
+            var written: String?
+            along.end { written = $0 }
+            while written == nil, Date().timeIntervalSince(let_go) < 60 { try? await Task.sleep(nanoseconds: 5_000_000) }
+            let waited = Date().timeIntervalSince(let_go)
+            Listener.real = false
+            Listener.showsWords = true
+            note(String(format: "%@: spoken for %.0f s, it showed its words %d times and the text was there %.2f s after the end. Written at the end, it takes %.2f s", name, Double(spoken.count) / 16000, shown.count, waited, once))
+            note("along: \(written ?? "nothing")")
+            check(shown.count >= 8 && kept(String(shown[shown.count / 2].prefix(30)), in: atOnce ?? "") >= 0.8, "\(name): while it is spoken, the model's own words are shown")
+            check(kept(atOnce ?? "-", in: written ?? "") >= 0.95 && kept(written ?? "-", in: atOnce ?? "") >= 0.95, "\(name): written along, the text is what it is written at once")
+            check(waited < max(0.25, once * 2 + 0.1), "\(name): and it is there no later than it would be written at the end")
+
             if engine.wantsWordFiles, Models.shared.canFetchWordFiles {
                 // What times its words is fetched apart from it, and only when asked for.
                 check(!engine.timesWords && !Models.shared.hasWordFiles, "\(name): it times no words until the files for that are fetched")

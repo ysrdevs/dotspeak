@@ -27,6 +27,7 @@ enum SelfTest {
         case "engines": return await EngineSelfTest.run()
         case "serve": return await ServeSelfTest.run()
         case "cleanup": return await CleanupSelfTest.run()
+        case "edit": return await EditSelfTest.run()
         default:
             print("no such check: \(name)")
             return 1

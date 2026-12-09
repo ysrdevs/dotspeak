@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Scribes.shared.prepare(Scribes.current(language: Preferences.shared.language))
             // And so is the model that tidies, if one is in use.
             if Polisher.wanted { Polisher.shared.prepare() }
+            if Preferences.shared.editsBySpeech { Editor.warm() }
         }
         // The door for other programs opens only if it was switched on in Settings.
         LocalServer.shared.apply()

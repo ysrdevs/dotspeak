@@ -169,6 +169,15 @@ final class Preferences {
         set { store.set(newValue?.saved ?? "", for: "shortcut") }
     }
 
+    /// The keys that open the last dictation to be put right, or nil for none.
+    var fixShortcut: Shortcut? {
+        get {
+            guard let saved = overrides["fixShortcut"] ?? store.object("fixShortcut") as? String else { return Shortcut.fixing }
+            return Shortcut(saved: saved)
+        }
+        set { store.set(newValue?.saved ?? "", for: "fixShortcut") }
+    }
+
     /// The language that is spoken, as "en-US", nil for the Mac's own, or `anyLanguage` for whatever is spoken.
     var language: String? {
         get { (overrides["language"] ?? store.object("language") as? String).flatMap { $0.isEmpty ? nil : $0 } }
@@ -224,6 +233,18 @@ final class Preferences {
     var polishes: Bool {
         get { flag("polishes", false) }
         set { store.set(newValue, for: "polishes") }
+    }
+
+    /// Whether, with text selected, what is said is what to do with it and not something to type.
+    var editsBySpeech: Bool {
+        get { flag("editsBySpeech", false) }
+        set { store.set(newValue, for: "editsBySpeech") }
+    }
+
+    /// How the model that tidies is asked to make the text read.
+    var tone: Polish.Tone {
+        get { Polish.Tone(rawValue: overrides["tone"] ?? store.object("tone") as? String ?? "") ?? .byApp }
+        set { store.set(newValue.rawValue, for: "tone") }
     }
 
     /// Whether a space is put before the text when the cursor sits right after a word.

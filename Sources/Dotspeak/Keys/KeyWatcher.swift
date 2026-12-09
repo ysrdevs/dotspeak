@@ -146,6 +146,12 @@ enum Hotkeys {
     static var onDown: () -> Void = {}
     static var onUp: () -> Void = {}
     static var onEscape: () -> Void = {}
+    /// The keys for putting the last dictation right were pressed.
+    static var onFix: () -> Void = {}
+    /// How the keys for putting the last dictation right stand.
+    private(set) static var fixStanding = Standing.none
+    private static var fix: EventHotKeyRef?
+    private(set) static var pretendedFix: Shortcut?
     /// The shortcut stays quiet while one is being typed into its settings field.
     static var paused = false
 
@@ -159,16 +165,18 @@ enum Hotkeys {
     private(set) static var pretended: Shortcut?
     private(set) static var pretendedEscape = false
     /// How many keys macOS is holding for the app. For checks: none in a scratch home.
-    static var held: Int { (main == nil ? 0 : 1) + (escape == nil ? 0 : 1) }
+    static var held: Int { (main == nil ? 0 : 1) + (escape == nil ? 0 : 1) + (fix == nil ? 0 : 1) }
 
     /// Takes up the shortcut as the settings now have it.
     static func apply() {
         release()
         guard let shortcut = Preferences.shared.shortcut, shortcut.isUsable else {
             standing = .none
+            applyFix()
             NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
             return
         }
+        applyFix()
         if pretend {
             pretended = shortcut
             standing = .on
@@ -182,11 +190,33 @@ enum Hotkeys {
         NotificationCenter.default.post(name: .shortcutsChanged, object: nil)
     }
 
+    /// Takes up the keys for putting the last dictation right. The same keys as the dictation's are the dictation's.
+    private static func applyFix() {
+        guard let shortcut = Preferences.shared.fixShortcut, shortcut.isUsable, shortcut != Preferences.shared.shortcut else {
+            fixStanding = .none
+            return
+        }
+        if pretend {
+            pretendedFix = shortcut
+            fixStanding = .on
+        } else {
+            installHandler()
+            var reference: EventHotKeyRef?
+            let status = RegisterEventHotKey(shortcut.keyCode, shortcut.carbonModifiers, EventHotKeyID(signature: signature, id: 3), GetEventDispatcherTarget(), 0, &reference)
+            fix = status == noErr ? reference : nil
+            fixStanding = fix == nil ? .taken : .on
+        }
+    }
+
     static func release() {
         if let main { UnregisterEventHotKey(main) }
         main = nil
         pretended = nil
         standing = .none
+        if let fix { UnregisterEventHotKey(fix) }
+        fix = nil
+        pretendedFix = nil
+        fixStanding = .none
     }
 
     /// Escape belongs to the app only while it is listening, and to whatever is in front the rest of the time.
@@ -229,6 +259,8 @@ enum Hotkeys {
         guard !paused else { return }
         if which == 2 {
             if pressed { onEscape() }
+        } else if which == 3 {
+            if pressed { onFix() }
         } else if pressed {
             onDown()
         } else {
@@ -239,6 +271,16 @@ enum Hotkeys {
     static func set(_ shortcut: Shortcut?) {
         Preferences.shared.shortcut = shortcut
         apply()
+    }
+
+    static func setFix(_ shortcut: Shortcut?) {
+        Preferences.shared.fixShortcut = shortcut
+        apply()
+    }
+
+    /// The keys for putting the last dictation right, when they are working.
+    static var fixShortcut: Shortcut? {
+        fixStanding == .on ? Preferences.shared.fixShortcut : nil
     }
 
     /// The shortcut when it is working.

@@ -255,6 +255,14 @@ enum EngineSelfTest {
                 let words = timed?.words ?? []
                 check(words.count >= 100 && words.map(\.text).joined(separator: " ") == timed?.text && zip(words, words.dropFirst()).allSatisfy { $0.end <= $1.start + 1e-6 },
                       "\(name): and then every word has its time, without the model being loaded again (\(words.count) words)")
+                // Only the local server asks for the times, and switched off it takes what answers with it.
+                let held = await Scribes.shared.holdsWordTimes()
+                Preferences.shared.servesApps = false
+                LocalServer.shared.apply()
+                let kept = await Scribes.shared.holdsWordTimes()
+                check(held && !kept && Scribes.shared.loaded == engine, "\(name): the local server switched off, what timed the words leaves memory and the model stays")
+                let again = try? await Transcriber.write(whole, with: engine, language: "en", tidy: true, timed: true)
+                check(again?.words.count == words.count, "\(name): and asked again, the words are timed again")
             }
 
             Models.shared.remove(engine)

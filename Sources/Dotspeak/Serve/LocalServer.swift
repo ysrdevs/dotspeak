@@ -151,6 +151,8 @@ final class LocalServer {
         listener = nil
         state = .off
         try? FileManager.default.removeItem(at: Self.inbox)
+        // Only the server asks when each word was said, so what answers that goes with it.
+        Scribes.shared.forgetWordTimes()
     }
 
     private func start(on port: Int, retry: Bool) {
@@ -230,6 +232,8 @@ final class LocalServer {
     /// After a recording, the model the dictation key uses is put back in memory if another was asked for,
     /// once nothing has been asked for a minute.
     func restLater() {
+        // A recording that was still being written when the server was switched off has now been.
+        if listener == nil { Scribes.shared.forgetWordTimes() }
         rest?.cancel()
         let item = DispatchWorkItem {
             MainActor.assumeIsolated {

@@ -102,7 +102,23 @@ final class Nano: Scribe {
     /// Whether the files that time a model's words are on this Mac.
     static func canTime(_ folder: URL) -> Bool { WordClock.place(for: folder) != nil }
 
+    var holdsWordTimes: Bool {
+        clocking.lock()
+        defer { clocking.unlock() }
+        return clock != nil
+    }
+
+    /// Only the local server asks for the times, so this is called when it is switched off. A stretch being
+    /// timed keeps what it was given until it is done.
+    func forgetWordTimes() {
+        clocking.lock()
+        clock = nil
+        clockFailed = false
+        clocking.unlock()
+    }
+
     func hear(_ sound: ArraySlice<Float>, language: String?, tidy: Bool, timed: Bool) throws -> Heard {
+        var mine: WordClock?
         if timed {
             clocking.lock()
             defer { clocking.unlock() }
@@ -116,9 +132,10 @@ final class Nano: Scribe {
                 clock = nil
                 clockFailed = false
             }
+            mine = clock
         }
         let known = Self.code(language).flatMap { Self.languages[$0] == nil ? nil : $0 }
-        return try hear(sound, opening: opening(language: language, tidy: tidy), clock: timed ? clock : nil, language: known)
+        return try hear(sound, opening: opening(language: language, tidy: tidy), clock: mine, language: known)
     }
 
     /// A language as two letters.

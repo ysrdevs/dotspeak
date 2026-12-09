@@ -15,10 +15,16 @@ protocol Scribe: AnyObject {
     func hear(_ sound: ArraySlice<Float>, language: String?, tidy: Bool, timed: Bool) throws -> Heard
     /// How many stretches it can hear at the same time, from as many threads. One is one after another.
     var atOnce: Int { get }
+    /// Whether something loaded apart from the model, only to time its words, is in memory.
+    var holdsWordTimes: Bool { get }
+    /// Lets go of that. It is loaded again the next time the times are asked for.
+    func forgetWordTimes()
 }
 
 extension Scribe {
     var atOnce: Int { 1 }
+    var holdsWordTimes: Bool { false }
+    func forgetWordTimes() {}
 }
 
 enum ScribeProblem: Error {

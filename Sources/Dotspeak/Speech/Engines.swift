@@ -604,6 +604,19 @@ final class Scribes: @unchecked Sendable {
         }
     }
 
+    /// Lets go of what times the words of the model in memory, when dictations waiting to be written have
+    /// been. The model itself stays.
+    func forgetWordTimes() {
+        work.async { [self] in scribe?.forgetWordTimes() }
+    }
+
+    /// Whether what times the words of the model in memory is in memory too.
+    func holdsWordTimes() async -> Bool {
+        await withCheckedContinuation { answer in
+            work.async { [self] in answer.resume(returning: scribe?.holdsWordTimes ?? false) }
+        }
+    }
+
     /// The model now in memory, if there is one.
     var loaded: Engine? {
         lock.lock()

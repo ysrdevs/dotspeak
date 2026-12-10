@@ -6,7 +6,7 @@ Hold a key, speak, and the words are typed where the cursor is. Free and open so
 
 The speech is written down on this Mac: by macOS's own recognition, or by a model you choose. Dotspeak has no account and no dependencies.
 
-![The Dotspeak panel while listening: a meter, the word LISTENING, a clock and the words heard so far](docs/panel.png)
+![The pill while listening: a dark pill with a small meter of dots](docs/pill.png)
 
 ## How to use it
 
@@ -16,11 +16,11 @@ The speech is written down on this Mac: by macOS's own recognition, or by a mode
 - **esc** cancels, and nothing is typed.
 - **⌃⌥F** opens the last dictation to put it right.
 
-A small pill at the bottom of the screen shows that Dotspeak is listening, and it is gone the moment your words are typed.
+A small pill at the bottom of the screen shows that Dotspeak is listening, as in the picture at the top, and it is gone the moment your words are typed.
 
-![The pill while listening: a dark pill with a small meter of dots](docs/pill.png)
+**Words as you speak** in Settings shows a panel with the words as they are heard instead. Either can sit under the menu bar. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
 
-**Words as you speak** in Settings shows a panel with the words as they are heard instead, as in the picture at the top. Either can sit under the menu bar. The held key can be fn, right ⌘, right ⌥ or right ⌃, and the shortcut can be any you like.
+![The Dotspeak panel while listening: a meter, the word LISTENING, a clock and the words heard so far](docs/panel.png)
 
 The text goes in by paste. Whatever was on the clipboard is put back a moment later, and clipboard managers are told to leave the dictation out.
 

@@ -1334,6 +1334,8 @@ final class SettingsPane: FlippedView {
                 ActionItem(Self.keepWords(count), checked: Preferences.shared.historyLimit == count) {
                     Preferences.shared.historyLimit = count
                     History.shared.trim()
+                    // Recordings follow: with nothing kept, their words stay only until the app is quit.
+                    Recordings.shared.save()
                     NotificationCenter.default.post(name: History.changed, object: nil)
                     self?.refresh()
                 }

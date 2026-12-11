@@ -3,8 +3,9 @@ import AppKit
 /// A made-up morning of dictating, for pictures and checks. Nothing of anybody's real words is in it.
 @MainActor
 enum Demo {
-    /// DOTSPEAK_DEMO names the scene: history, empty, dictionary, snippets, settings, welcome, welcome-access,
-    /// welcome-models, hud, hud-locked, hud-typed, hud-copied, hud-short.
+    /// DOTSPEAK_DEMO names the scene: history, empty, recordings, recordings-empty, recordings-writing, recording,
+    /// dictionary, snippets, settings, welcome, welcome-access, welcome-models, hud, hud-locked, hud-typed,
+    /// hud-copied, hud-short.
     static let scene = App.environment["DOTSPEAK_DEMO"] ?? "history"
 
     /// The time on the made-up Mac's clock, today: pictures taken on different days then say the same.
@@ -37,6 +38,25 @@ enum Demo {
         ("Best,\nSam", "Mail", 50 * 60, 2),
     ]
 
+    /// Recordings that were written down, newest first: the file, how it begins, how long ago in minutes, how
+    /// long it runs in seconds, and how many words it came to.
+    static let recorded: [(name: String, text: String, ago: Double, seconds: Double, words: Int)] = [
+        ("Planning call.m4a", "Thanks for joining. Three things today: the launch date, the screenshots, and who writes the release notes. Let's start with the date.\n\nNadia, you said Thursday could work if the download link is checked by Wednesday night. Is that still true?\n\nYes. The link is the only thing left on my side. I'll check it tomorrow morning and write to everyone once it's done.\n\nGood. Then the screenshots. Saoirse took new ones last week, and they need one more pass for the dark background.", 12, 1445, 3412),
+        ("Voice memo.m4a", "Idea for the garden: move the tomatoes to the south wall, and put the herbs where the tomatoes were. Ask about the water barrel on Saturday.", 3 * 60, 48, 26),
+        ("Interview with Saoirse.mp4", "So tell me how the project started. It started with a broken shelf, honestly. I wanted to know why it fell, and I ended up reading about brackets for a week.", 26 * 60, 3125, 7208),
+    ]
+
+    /// Fills the recordings. Their words are in the list and nowhere else: no file is read.
+    static func fillRecordings(now: Date = Demo.clock) {
+        Recordings.shared.clear()
+        for item in recorded.reversed() {
+            let lines = item.text.components(separatedBy: "\n\n").enumerated().map { index, line in Passage(start: Double(index) * 6, end: Double(index) * 6 + 5, text: line) }
+            // Only the film's words are timed one by one, as if the files for that came later.
+            let timed = item.name.hasSuffix(".mp4") ? Transcriber.guessed(item.text, from: 0, to: 12, spaced: true) : []
+            Recordings.shared.add(Recording(date: now.addingTimeInterval(-item.ago * 60), name: item.name, text: item.text, seconds: item.seconds, words: item.words, model: Engine.nano.title, lines: lines, timed: timed))
+        }
+    }
+
     /// Fills the dictionary, the snippets and the history.
     static func fill(now: Date = Demo.clock) {
         Preferences.shared.terms = terms
@@ -67,8 +87,21 @@ enum Demo {
             return FixWindow.shared.root
         }
         if scene != "empty", !scene.hasPrefix("welcome") { fill() }
+        if scene.hasPrefix("recording") {
+            // A made-up Mac has no model: the picture says the one most people have writes them down.
+            DropCard.pretendedWriter = .nano
+            if scene != "recordings-empty" { fillRecordings() }
+            if scene == "recordings-writing" {
+                Recordings.shared.pretend(Recordings.Work(name: "Standup.m4a", share: 0.42), waiting: [URL(fileURLWithPath: "/Recordings/Review.m4a")])
+            }
+        }
+        if scene == "recording" {
+            if let newest = Recordings.shared.entries.first { RecordingWindow.shared.open(newest) }
+            return RecordingWindow.shared.root
+        }
         let pane: RootView.Pane
         switch scene {
+        case "recordings", "recordings-empty", "recordings-writing": pane = .recordings
         case "dictionary": pane = .dictionary
         case "snippets": pane = .snippets
         case "settings", "settings-test": pane = .settings

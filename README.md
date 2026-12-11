@@ -106,6 +106,14 @@ A **snippet** is a text with a name. Say the name by itself, or "insert" and the
 
 ![The dictionary: words, and the ways they were heard](docs/dictionary.png)
 
+## Recordings and videos
+
+Drop a sound file or a video anywhere on the Dotspeak window, or choose **Write Down a Recording…** from the menu, and **Recordings** shows what is said in it: a voice memo, a meeting, an interview, the sound of a film. A model you have downloaded writes it down on this Mac, several files one after the other, and the file itself is left as it is.
+
+Click a recording to read it. **Save As** gives the words as plain text or with the time of each sentence, and as subtitles (.srt) or web subtitles (.vtt), a line at a time or a word at a time. A word at a time needs every word's time: Parakeet has them always, and the Transcribe models once **Word times** is downloaded in Settings.
+
+![Recordings: a place to drop a recording or a video, and three that were written down, each with its file, its words and its length](docs/recordings.png)
+
 ## For other apps and agents
 
 **Local server** in Settings lets other programs on this Mac hand Dotspeak a recording and get back what was said, written down by a model you have downloaded. It is off until you switch it on.
@@ -161,6 +169,7 @@ In a password field the text is copied and not typed.
 - The first time a language is used, macOS downloads what it needs for it from Apple.
 - A model is downloaded from Hugging Face or GitHub when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
 - History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
+- A recording or a video you hand over is read where it lies, and Dotspeak keeps no copy of it. Its words are kept like the history: in a file only you can read, and not at all with the history off.
 - Dotspeak watches for its keys. It does not read what you type.
 - With Tidy with a model on, Dotspeak reads the name of the app in front, the site when it is a browser, and up to 160 characters before the cursor, to choose the tone and to carry a sentence on. With Speak to edit on, it reads the selected text. Both are used for that one dictation on this Mac and kept nowhere, and a password field is never read.
 - The microphone is open only while Dotspeak is listening, and the pill shows when it is.

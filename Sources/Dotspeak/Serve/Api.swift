@@ -90,7 +90,7 @@ enum Desk {
         return facts
     }
 
-    static func write(_ ask: Ask, gone: @escaping @Sendable () -> Bool) async -> Result<Transcript, Refusal> {
+    static func write(_ ask: Ask, gone: @escaping @Sendable () -> Bool, progress: (@Sendable (Double) -> Void)? = nil) async -> Result<Transcript, Refusal> {
         let picked = await MainActor.run { engine(for: ask.model) }
         guard case .success(let engine) = picked else {
             if case .failure(let refusal) = picked { return .failure(refusal) }
@@ -118,7 +118,7 @@ enum Desk {
         }
         await MainActor.run { Rest.hold() }
         do {
-            let transcript = try await Transcriber.write(samples, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, stopped: gone)
+            let transcript = try await Transcriber.write(samples, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, stopped: gone, progress: progress)
             await MainActor.run {
                 Rest.release()
                 LocalServer.shared.restLater()

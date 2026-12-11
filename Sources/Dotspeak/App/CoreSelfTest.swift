@@ -39,6 +39,7 @@ enum CoreSelfTest {
         await running()
         about()
         history()
+        recordings()
         pages()
         return SelfTest.finish()
     }
@@ -1070,6 +1071,115 @@ enum CoreSelfTest {
         check(HomeCard.stats(words: 95, speed: 71) == ("95 words", "71 a minute") && HomeCard.stats(words: 0, speed: nil).speed == "Dictated", "home: the card says how much was dictated and how fast")
     }
 
+    // MARK: Recordings
+
+    /// What can be checked with no model on this Mac: what is taken, what is kept of it, and what the page
+    /// says. A recording written down by a model is checked with the models.
+    private static func recordings() {
+        let store = Recordings.shared
+        store.clear()
+        let file = App.home.appendingPathComponent("recordings.json")
+        check(!FileManager.default.fileExists(atPath: file.path), "recordings: with nothing written down there is no file")
+        let taken = ["a.m4a", "b.MP3", "c.wav", "d.aiff", "e.caf", "f.flac", "g.mp4", "h.mov"].allSatisfy { Recordings.takes(URL(fileURLWithPath: "/nowhere/\($0)")) }
+        let left = ["notes.txt", "picture.png", "paper.pdf", "nothing", "page.html"].allSatisfy { !Recordings.takes(URL(fileURLWithPath: "/nowhere/\($0)")) }
+        check(taken && left && !Recordings.takes(URL(string: "https://example.com/a.m4a")!), "recordings: a sound file or a film on this Mac is taken, and nothing else")
+
+        let passages = [Passage(start: 0, end: 2, text: "One."), Passage(start: 2.2, end: 4, text: " Two. "), Passage(start: 7, end: 9, text: "Three."), Passage(start: 9, end: 9, text: " ")]
+        check(Recordings.paragraphs(passages) == "One. Two.\n\nThree.", "recordings: a pause begins a new paragraph")
+        check(Recordings.paragraphs(passages.map { Passage(start: 0, end: 0, text: $0.text) }, letters: 8) == "One. Two.\n\nThree.", "recordings: and so does a paragraph that has grown long")
+        check(Recordings.paragraphs([Passage(start: 0, end: 1, text: "你好。"), Passage(start: 1, end: 2, text: "再见。")], spaced: false) == "你好。再见。", "recordings: writing that has no spaces is joined with none")
+
+        let transcript = Transcript(text: "Ask nadya. Then go.", words: [Word(text: "Ask", start: 0, end: 0.5), Word(text: "nadya.", start: 0.55, end: 1.2), Word(text: "Then", start: 2.4, end: 2.8), Word(text: "go.", start: 2.9, end: 3.3)], passages: [Passage(start: 0, end: 2, text: "Ask nadya."), Passage(start: 2, end: 4, text: "Then go.")], duration: 4, engine: .nano, language: "en")
+        let made = Recordings.recording(from: transcript, name: "memo.m4a", date: Demo.clock, terms: Demo.terms)
+        check(made.text == "Ask Nadia. Then go." && made.words == 4 && made.seconds == 4 && made.model == "Transcribe 2 Nano" && made.stem == "memo", "recordings: what is kept is the words, with the dictionary's spellings, and what wrote them")
+        check(made.lines == [Passage(start: 0, end: 1.2, text: "Ask Nadia."), Passage(start: 2.4, end: 3.3, text: "Then go.")] && made.timed.map(\.text) == ["Ask", "Nadia.", "Then", "go."] && made.timed[2].start == 2.4, "recordings: and the lines of its subtitles, and every word, each with its time")
+        let untimed = Recordings.recording(from: Transcript(text: "Ask nadya. Then go.", words: [], passages: transcript.passages, duration: 4, engine: .nano, language: "en"), name: "memo.m4a", date: Demo.clock, terms: Demo.terms)
+        check(untimed.lines == [Passage(start: 0, end: 2, text: "Ask Nadia."), Passage(start: 2, end: 4, text: "Then go.")] && untimed.timed.isEmpty, "recordings: from a model that times no words, the lines are its sentences")
+        let silent = Recordings.recording(from: Transcript(text: " ", words: [], passages: [], duration: 9, engine: .parakeet, language: nil), name: "quiet.wav", date: Demo.clock, terms: [])
+        check(silent.words == 0 && silent.text.isEmpty, "recordings: one with nobody speaking comes to no words")
+
+        store.add(made)
+        let mode = (try? FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int) ?? 0
+        let written = (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) } ?? ""
+        check(mode == 0o600 && written.contains("memo.m4a") && written.contains("[\"Then\",2.4,2.8]") && !written.contains("\\/") && !written.contains("audio"), "recordings: only the user may read the file, which holds the name and the words and neither the sound nor where it lies")
+        store.load()
+        check(store.entries == [made], "recordings: it is read back as it was written")
+        let old = Data(#"[{"id":"a","date":0,"name":"old.wav","text":"Two words"}]"#.utf8)
+        let read = try? JSONDecoder().decode([Recording].self, from: old)
+        check(read?.first?.words == 2 && read?.first?.timed.isEmpty == true && read?.first?.lines.isEmpty == true, "recordings: one kept with less about it is still read")
+        check(RecordingRow.facts(for: made, now: Demo.clock) == "\(Words.when(Demo.clock, now: Demo.clock)) · memo.m4a · 4 words · 4 s", "recordings: a line of facts reads the time · the file · 4 words · 4 s")
+
+        let out = App.home.appendingPathComponent("recordings-check", isDirectory: true)
+        try? FileManager.default.removeItem(at: out)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        var files: [Recordings.Kind: String] = [:]
+        for kind in Recordings.Kind.allCases {
+            let url = out.appendingPathComponent("memo-\(kind).\(kind.ending)")
+            if Recordings.write(made, as: kind, to: url) { files[kind] = try? String(contentsOf: url, encoding: .utf8) }
+        }
+        check(files[.text] == "Ask Nadia. Then go.\n", "recordings: the words can be saved as a text")
+        check(files[.timedText] == "[0:00] Ask Nadia.\n[0:02] Then go.\n" && Recordings.timedText(untimed.lines) == "[0:00] Ask Nadia.\n[0:02] Then go.\n", "recordings: or a sentence to a line, each with the time it begins")
+        check(Recordings.stamp(7.9) == "0:07" && Recordings.stamp(760) == "12:40" && Recordings.stamp(3725) == "1:02:05", "recordings: a time reads 0:07, 12:40, 1:02:05")
+        check(files[.lines] == "1\n00:00:00,000 --> 00:00:01,200\nAsk Nadia.\n\n2\n00:00:02,400 --> 00:00:03,300\nThen go.\n" && Recordings.contents(of: untimed, as: .lines) == "1\n00:00:00,000 --> 00:00:02,000\nAsk Nadia.\n\n2\n00:00:02,000 --> 00:00:04,000\nThen go.\n", "recordings: or as subtitles, a line at a time")
+        check(files[.words] == "1\n00:00:00,000 --> 00:00:00,550\nAsk\n\n2\n00:00:00,550 --> 00:00:01,200\nNadia.\n\n3\n00:00:02,400 --> 00:00:02,900\nThen\n\n4\n00:00:02,900 --> 00:00:03,300\ngo.\n", "recordings: or a word at a time, each word staying until the next when they are close")
+        check(files[.webLines] == "WEBVTT\n\n00:00:00.000 --> 00:00:01.200\nAsk Nadia.\n\n00:00:02.400 --> 00:00:03.300\nThen go.\n" && files[.webWords]?.hasPrefix("WEBVTT\n\n00:00:00.000 --> 00:00:00.550\nAsk\n\n00:00:00.550 --> 00:00:01.200\nNadia.\n") == true, "recordings: and both as the web takes them")
+        check(Recordings.Kind.allCases.map(\.ending) == ["txt", "txt", "srt", "srt", "vtt", "vtt"], "recordings: each with its own ending")
+        check(Recordings.Kind.allCases.allSatisfy { Recordings.can(made, be: $0) } && Recordings.Kind.allCases.filter { Recordings.can(untimed, be: $0) } == [.text, .timedText, .lines, .webLines], "recordings: one whose words were not timed cannot be saved a word at a time")
+        let offered = store.saveItems(for: made) { nil }.map { "\($0.title)\($0.isEnabled ? "" : " -")" }
+        check(offered == ["Text (.txt) -", "Plain", "With Times", " -", "Subtitles (.srt) -", "A Line at a Time", "A Word at a Time", " -", "Web Subtitles (.vtt) -", "A Line at a Time", "A Word at a Time"], "recordings: the menu offers them under three headings")
+        let fewer = store.saveItems(for: untimed) { nil }
+        check(fewer.count == 13 && !fewer[6].isEnabled && !fewer[10].isEnabled && fewer[5].isEnabled && fewer[12].title == "No word was timed in this one. Word times in Settings does it for the next.", "recordings: and says why a word at a time cannot be chosen")
+        try? FileManager.default.removeItem(at: out)
+
+        Preferences.shared.historyLimit = 0
+        store.save()
+        check(store.entries == [made] && !FileManager.default.fileExists(atPath: file.path), "recordings: with nothing kept, the words stay until the app is quit and no file is written")
+        check(RecordingsPane.kept(1, keeps: false) == "Here until Dotspeak is quit: nothing is kept" && RecordingsPane.kept(3, keeps: true) == "3 kept, on this Mac only", "recordings: and the page says so")
+        store.load()
+        check(store.entries.isEmpty, "recordings: opened again, they are gone")
+        Preferences.shared.historyLimit = 200
+
+        check(Recordings.words(for: "no_sound", name: "a.mp4") == "a.mp4 has no sound in it." && Recordings.words(for: "too_long", name: "a.mp4") == "a.mp4 is longer than four hours."
+              && Recordings.words(for: "unreadable", name: "a.mp4") == "Dotspeak could not read sound from a.mp4." && Recordings.words(for: "model_failed", name: "a.mp4", said: "Parakeet could not be loaded.") == "Parakeet could not be loaded.",
+              "recordings: one that cannot be written says why")
+
+        let language = Preferences.shared.language
+        Preferences.shared.language = "de-DE"
+        let german = Recordings.language(for: .nano)
+        Preferences.shared.language = "sv-SE"
+        let swedish = (Recordings.language(for: .nano), Recordings.language(for: .parakeet))
+        Preferences.shared.language = Preferences.anyLanguage
+        let any = Recordings.language(for: .nano)
+        Preferences.shared.language = language
+        check(german == "de" && swedish.0 == nil && swedish.1 == "sv" && any == nil, "recordings: the language is the one chosen where the model knows it, and whichever is spoken otherwise")
+
+        var card = DropCard.face(work: nil, waiting: 0, problem: nil, writer: .nano, language: "en")
+        check(card.face.title == "Drop a recording or a video here" && card.face.detail == "Transcribe 2 Nano writes down what is said, on this Mac, in English." && card.face.button == "Choose a File…" && card.move == .choose && !card.face.warns,
+              "recordings: the card says what to drop, and what writes it down")
+        card = DropCard.face(work: nil, waiting: 0, problem: nil, writer: .parakeet, language: nil)
+        check(card.face.detail == "Parakeet writes down what is said, on this Mac.", "recordings: with no language chosen it names none")
+        card = DropCard.face(work: nil, waiting: 0, problem: nil, writer: nil, language: nil)
+        check(card.face.detail == "A model writes recordings down. Download one in Settings." && card.face.button == "Open Settings" && card.move == .settings && card.face.warns, "recordings: with no model on this Mac it says to download one, and leads to Settings")
+        card = DropCard.face(work: Recordings.Work(name: "call.m4a"), waiting: 0, problem: nil, writer: .nano, language: nil)
+        check(card.face.title == "call.m4a" && card.face.detail == "Reading the file" && card.face.button == "Stop" && card.move == .stop && card.face.working, "recordings: one being written is named while its file is read")
+        card = DropCard.face(work: Recordings.Work(name: "call.m4a", share: 0.416), waiting: 2, problem: "old", writer: .nano, language: nil)
+        check(card.face.detail == "Writing it down: 42 % · 2 more wait" && card.face.share == 0.416, "recordings: then it says how far it is, and how many wait")
+        card = DropCard.face(work: Recordings.Work(name: "call.m4a", share: 0.9, stopping: true), waiting: 0, problem: nil, writer: .nano, language: nil)
+        check(card.face.detail == "Stopping", "recordings: and that it is stopping")
+        card = DropCard.face(work: nil, waiting: 0, problem: "a.mp4 has no sound in it.", writer: .nano, language: nil)
+        check(card.face.detail == "a.mp4 has no sound in it." && card.face.warns && card.move == .choose, "recordings: what went wrong stays on the card until something else is tried")
+
+        store.take([URL(fileURLWithPath: "/nowhere/notes.txt")])
+        check(store.problem == "notes.txt is not a sound file or a video." && store.work == nil && store.waiting.isEmpty, "recordings: a file that is neither is turned away")
+        store.take([URL(fileURLWithPath: "/nowhere/call.m4a"), URL(fileURLWithPath: "/nowhere/other.m4a")])
+        check(store.problem == "A model writes recordings down. Download one in Settings." && store.work == nil && store.waiting.isEmpty && store.entries.isEmpty, "recordings: with no model, nothing is begun")
+        store.pretend(Recordings.Work(name: "call.m4a", share: 0.5), waiting: [URL(fileURLWithPath: "/nowhere/next.m4a")])
+        store.stop()
+        check(store.work?.stopping == true && store.waiting.isEmpty, "recordings: stopping lets go of the ones that wait")
+        store.pretend(nil)
+        store.clear()
+    }
+
     // MARK: The window
 
     private static func pages() {
@@ -1090,8 +1200,8 @@ enum CoreSelfTest {
         check(root.history.card.words.stringValue == "\(History.shared.words) words" && root.history.card.mic.stringValue == "Mac's Choice" && root.history.card.hint.stringValue == "and speak, in any app", "home: its card has the key, the microphone and the words dictated")
         let plan = root.history.plan
         check(plan.days.first?.title == "Today" && plan.days.count > 1 && plan.rows.first == HistoryPane.Plan.heading && plan.height == CGFloat(plan.days.count) * HistoryPane.Plan.heading + CGFloat(plan.rows.count) * HistoryRow.height, "history page: the dictations are listed a day at a time, each day under its heading")
-        check(root.sidebar.rows.map(\.title) == ["Home", "Dictionary", "Snippets", "Settings"] && (root.sidebar.rows.last?.frame.minY ?? 0) > root.sidebar.bounds.height - 60, "side bar: home comes first, and Settings is at the foot")
-        check(root.sidebar.rows.map(\.count.stringValue) == ["9", "5", "3", ""], "side bar: each place says how much is in it")
+        check(root.sidebar.rows.map(\.title) == ["Home", "Recordings", "Dictionary", "Snippets", "Settings"] && (root.sidebar.rows.last?.frame.minY ?? 0) > root.sidebar.bounds.height - 60, "side bar: home comes first, and Settings is at the foot")
+        check(root.sidebar.rows.map(\.count.stringValue) == ["9", "", "5", "3", ""], "side bar: each place says how much is in it")
         check(root.history.card.key.display.text == "HOLD FN" && root.sidebar.setup.isHidden, "home: it says which key to hold")
         check(root.history.menu(for: History.shared.entries[0]).items.map(\.title) == ["Copy", "Copy What Was Heard", "Fix…", "", "Delete"], "history page: a dictation can be copied, as typed or as heard, put right, and deleted")
         root.history.live[0]?.copy.action?()
@@ -1102,6 +1212,54 @@ enum CoreSelfTest {
         check(History.shared.entries.count == 8 && root.history.live[0]?.text.stringValue == Demo.said[1].text, "history page: its other button deletes it")
         root.history.confirmClear()
         check(History.shared.entries.isEmpty && root.history.live.isEmpty && root.history.clear.isHidden, "history page: clearing leaves nothing")
+
+        Demo.fillRecordings()
+        DropCard.pretendedWriter = .nano
+        window.show(.recordings)
+        root.layoutSubtreeIfNeeded()
+        let page = root.recordings
+        check(page.rows.count == 3 && page.rows[0].recording?.name == "Planning call.m4a" && page.rows[0].text.stringValue.hasPrefix("Thanks for joining.") && !page.rows[0].text.stringValue.contains("\n"), "recordings page: they are listed, newest first, each by how it begins")
+        check(page.facts.stringValue == "3 kept, on this Mac only" && !page.clear.isHidden && page.none.isHidden && root.sidebar.rows[1].count.stringValue == "3", "recordings page: it says how many are kept, and so does the side bar")
+        check(page.card.title.stringValue == "Drop a recording or a video here" && page.card.button.title == "Choose a File…" && page.card.frame.height == DropCard.height, "recordings page: its card is where one is dropped or chosen")
+        check(page.rows[0].facts.stringValue.hasSuffix("Planning call.m4a · 3,412 words · 24 min 5 s"), "recordings page: a row says the file, the words and how long it runs")
+        check(page.menu(for: Recordings.shared.entries[0]).items.map(\.title) == ["Open", "Copy", "", "Save As", "", "Delete"] && page.menu(for: Recordings.shared.entries[0]).items[3].submenu?.items.count == 13, "recordings page: one can be opened, copied, saved in every way, and deleted")
+        page.rows[1].copy.action?()
+        check(Typist.board.string(forType: .string) == Demo.recorded[1].text, "recordings page: its button copies all of it")
+        Recordings.shared.pretend(Recordings.Work(name: "Standup.m4a", share: 0.42))
+        check(page.card.title.stringValue == "Standup.m4a" && page.card.detail.stringValue == "Writing it down: 42 %" && page.card.button.title == "Stop", "recordings page: the card follows the one being written")
+        Recordings.shared.pretend(nil)
+        check(page.card.title.stringValue == "Drop a recording or a video here", "recordings page: and goes back when it is done")
+
+        let reader = RecordingWindow.shared
+        page.rows[0].onOpen(Recordings.shared.entries[0])
+        check(reader.isOpen && reader.title.stringValue == "Planning call.m4a" && reader.words.string == Demo.recorded[0].text && reader.save.title == "Save As…", "recording: a click opens its words in a window of their own")
+        let ways = reader.saveItems(for: Recordings.shared.entries[0])
+        check(ways.count == 13 && ways[1].isEnabled && ways[5].isEnabled && !ways[6].isEnabled, "recording: its Save As offers text and subtitles, and a word at a time only where the words were timed")
+        check(reader.saveItems(for: Recordings.shared.entries[2]).count == 11, "recording: as they were in the film")
+        check(reader.facts.stringValue.hasSuffix("3,412 words · 24 min 5 s · Written down by Transcribe 2 Nano") && !reader.words.isEditable && reader.words.isSelectable, "recording: with what wrote them, to read and select and not to change")
+        reader.copy.action?()
+        check(Typist.board.string(forType: .string) == Demo.recorded[0].text, "recording: and its button copies them")
+        reader.close()
+        check(!reader.isOpen && reader.recording == nil, "recording: it closes")
+
+        let board = NSPasteboard(name: NSPasteboard.Name("com.ysr.dotspeak.check.\(UUID().uuidString)"))
+        board.clearContents()
+        board.writeObjects([URL(fileURLWithPath: "/nowhere/notes.txt") as NSURL, URL(fileURLWithPath: "/nowhere/call.m4a") as NSURL])
+        let sound = RootView.wanted(board)
+        board.clearContents()
+        board.writeObjects([URL(fileURLWithPath: "/nowhere/notes.txt") as NSURL])
+        let text = RootView.wanted(board)
+        board.clearContents()
+        let nothing = RootView.wanted(board)
+        board.releaseGlobally()
+        check(sound && !text && !nothing, "recordings page: the window takes a drop that has a sound file or a film in it, and no other")
+
+        let lasts = page.rows[2]
+        page.rows[0].delete.action?()
+        check(Recordings.shared.entries.count == 2 && page.rows.count == 2 && page.rows[1] === lasts, "recordings page: one can be deleted, and the others keep their rows")
+        page.confirmClear()
+        check(Recordings.shared.entries.isEmpty && page.rows.isEmpty && page.clear.isHidden && !page.none.isHidden && page.facts.stringValue == "The words are kept here, and the file is left as it is.", "recordings page: clearing leaves nothing but the way to begin")
+        DropCard.pretendedWriter = nil
 
         window.show(.dictionary)
         root.layoutSubtreeIfNeeded()
@@ -1135,7 +1293,7 @@ enum CoreSelfTest {
         check(!snippets.save(), "snippets: a name with no text is not kept")
         snippets.second.text = "Thank you,\nSam"
         check(snippets.save() && Preferences.shared.snippets.count == 4 && Rules.apply("thanks", Preferences.shared.rules) == "Thank you,\nSam", "snippets: a new one is typed when its name is said")
-        check(root.sidebar.rows[2].count.stringValue == "4", "side bar: the count follows")
+        check(root.sidebar.rows[3].count.stringValue == "4", "side bar: the count follows")
 
         window.show(.settings)
         root.layoutSubtreeIfNeeded()
@@ -1285,7 +1443,7 @@ enum CoreSelfTest {
         MicPermission.pretend(.granted)
 
         let titles = AppMenu.build().items.map(\.title)
-        check(titles.first == "Start Dictation" && titles.contains("Copy Last Dictation") && titles.contains("Settings…") && titles.contains("Quit Dotspeak"), "menu: it starts a dictation and holds the app's own choices")
+        check(titles.first == "Start Dictation" && titles.contains("Copy Last Dictation") && titles.contains("Write Down a Recording…") && titles.contains("Settings…") && titles.contains("Quit Dotspeak"), "menu: it starts a dictation and holds the app's own choices")
         check(AppMenu.hint == "Or hold fn in any app and speak", "menu: it says which key to hold")
         check(StatusItemController.shared.item == nil && StatusItemController.icon().isTemplate, "menu: no item is put in the menu bar in a test run")
         check(LoginItem.requests == asked.2, "window: the login items were never touched")

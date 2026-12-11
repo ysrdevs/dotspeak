@@ -40,6 +40,7 @@ enum AppMenu {
             fix.keyEquivalentModifierMask = keys.modifiers
         }
         menu.addItem(fix)
+        menu.addItem(ActionItem("Write Down a Recording…", enabled: Preferences.shared.welcomed) { Recordings.shared.choose() })
         menu.addItem(.separator())
         menu.addItem(ActionItem("Open \(App.name)") { MainWindow.shared.show() })
         menu.addItem(ActionItem("Settings…", key: ",") { MainWindow.shared.show(.settings) })

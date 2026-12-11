@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if DebugTools.runIfAsked() { return }
 
         History.shared.load()
+        Recordings.shared.load()
         Hotkeys.apply()
         KeyWatcher.shared.start()
         StatusItemController.shared.install()
@@ -40,6 +41,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LocalServer.shared.apply()
         // The first time, the window says what macOS will ask about and why. Nothing is asked until a button is pressed.
         if !atLogin { MainWindow.shared.show(Self.firstPane) }
+        launched = true
+        if !opened.isEmpty { write(opened) }
+        opened = []
+    }
+
+    /// Whether the app has finished starting. Files it was opened with arrive before that.
+    private var launched = false
+    private var opened: [URL] = []
+
+    /// A sound file or a film opened with Dotspeak, or dropped on its icon, is written down.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard App.scratchHome == nil else { return }
+        if launched { write(urls) } else { opened += urls }
+    }
+
+    private func write(_ urls: [URL]) {
+        // Not before the introduction has been seen through: it has the window to itself.
+        guard Preferences.shared.welcomed else { return }
+        MainWindow.shared.show(.recordings)
+        Recordings.shared.take(urls)
     }
 
     /// Joins the parts: what the keys do, and the small panel that follows a dictation. The checks run with
@@ -85,6 +106,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         add(app)
 
         let file = NSMenu(title: "File")
+        file.addItem(ActionItem("Write Down a Recording…", key: "o") { Recordings.shared.choose() })
+        file.addItem(.separator())
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         add(file)
 

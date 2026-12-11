@@ -8,6 +8,23 @@ struct Word: Equatable {
     var end: Double
 }
 
+/// Kept in a file as three values in a row, to the hundredth of a second: a long recording has thousands.
+extension Word: Codable {
+    init(from decoder: Decoder) throws {
+        var row = try decoder.unkeyedContainer()
+        text = try row.decode(String.self)
+        start = try row.decode(Double.self)
+        end = try row.decode(Double.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var row = encoder.unkeyedContainer()
+        try row.encode(text)
+        try row.encode((start * 100).rounded() / 100)
+        try row.encode((end * 100).rounded() / 100)
+    }
+}
+
 /// What one stretch of sound was heard as. The words are there only when they were asked for and the model
 /// can time them.
 struct Heard {
@@ -16,7 +33,7 @@ struct Heard {
 }
 
 /// A run of words that belong together: a sentence, or a line of a subtitle.
-struct Passage: Equatable {
+struct Passage: Equatable, Codable {
     var start: Double
     var end: Double
     var text: String
@@ -48,8 +65,10 @@ enum Transcriber {
     /// A stretch quieter than this has nobody speaking in it, and a model handed one makes words up.
     static let silence: Float = 1e-4
 
+    /// `progress` is told how much of the recording has been written, from 0 to 1, as it goes.
     static func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, timed: Bool,
-                      stopped: @escaping @Sendable () -> Bool = { false }) async throws -> Transcript {
+                      stopped: @escaping @Sendable () -> Bool = { false },
+                      progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
         let duration = Double(samples.count) / Double(rate)
         guard let scribe = await Scribes.shared.scribe(for: engine) else { throw TranscriptProblem.noModel }
         let facts = (longest: scribe.longest, timesWords: scribe.timesWords, atOnce: scribe.atOnce)
@@ -62,6 +81,12 @@ enum Transcriber {
             for sample in samples[part.range] { power += sample * sample }
             if part.range.isEmpty || (power / Float(part.range.count)).squareRoot() < silence { heard[index] = Heard(text: "") } else { wanted.append(index) }
         }
+        progress?(0)
+        var written = 0
+        func wrote() {
+            written += 1
+            progress?(Double(written) / Double(max(wanted.count, 1)))
+        }
 
         if facts.atOnce <= 1 {
             for index in wanted {
@@ -70,6 +95,7 @@ enum Transcriber {
                     throw TranscriptProblem.noModel
                 }
                 heard[index] = one
+                wrote()
             }
         } else {
             // Several stretches at a time, each on a thread of its own. A new one is begun only when no
@@ -87,7 +113,12 @@ enum Transcriber {
                 }
                 for _ in 0..<facts.atOnce { begin() }
                 for await (index, one) in group {
-                    if let one { heard[index] = one } else { failed = true }
+                    if let one {
+                        heard[index] = one
+                        wrote()
+                    } else {
+                        failed = true
+                    }
                     await Scribes.shared.turn()
                     begin()
                 }
@@ -295,16 +326,37 @@ enum Subtitles {
         return lines
     }
 
-    static func srt(_ transcript: Transcript) -> String {
-        lines(transcript).enumerated().map { index, line in
+    static func srt(_ transcript: Transcript) -> String { srt(lines(transcript)) }
+
+    /// Lines that were made before, as the file.
+    static func srt(_ lines: [Passage]) -> String {
+        lines.enumerated().map { index, line in
             "\(index + 1)\n\(stamp(line.start, comma: true)) --> \(stamp(line.end, comma: true))\n\(line.text)\n"
         }.joined(separator: "\n")
     }
 
-    static func vtt(_ transcript: Transcript) -> String {
-        "WEBVTT\n\n" + lines(transcript).map { line in
+    static func vtt(_ transcript: Transcript) -> String { vtt(lines(transcript)) }
+
+    static func vtt(_ lines: [Passage]) -> String {
+        "WEBVTT\n\n" + lines.map { line in
             "\(stamp(line.start, comma: false)) --> \(stamp(line.end, comma: false))\n\(line.text)\n"
         }.joined(separator: "\n")
+    }
+
+    /// A line for every word, for subtitles that show one word at a time. Each stays until the next begins
+    /// when the two are close, so that the screen does not flicker between them.
+    static func each(_ words: [Word]) -> [Passage] {
+        var lines: [Passage] = []
+        for (index, word) in words.enumerated() {
+            let text = word.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            var end = max(word.end, word.start + 0.12)
+            if let next = words[(index + 1)...].first(where: { !$0.text.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                if next.start - word.end < 0.3 || end > next.start { end = max(next.start, word.start) }
+            }
+            lines.append(Passage(start: word.start, end: end, text: text))
+        }
+        return lines
     }
 }
 

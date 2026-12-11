@@ -40,6 +40,55 @@ enum ServeSelfTest {
         return data
     }
 
+    /// A film with a picture and the sound given, to check that what is said in a video is read. Returns
+    /// whether it was written.
+    static func film(_ samples: [Float], rate: Int = 16000, to url: URL) async -> Bool {
+        try? FileManager.default.removeItem(at: url)
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else { return false }
+        let side = 64
+        let picture = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: side, AVVideoHeightKey: side])
+        let frames = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: picture, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferWidthKey as String: side, kCVPixelBufferHeightKey as String: side,
+        ])
+        let sound = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVSampleRateKey: 44100, AVNumberOfChannelsKey: 1])
+        guard writer.canAdd(picture), writer.canAdd(sound) else { return false }
+        writer.add(picture)
+        writer.add(sound)
+        var shape = AudioStreamBasicDescription(mSampleRate: Double(rate), mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+                                                mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 1, mBitsPerChannel: 32, mReserved: 0)
+        var kind: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &shape, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &kind)
+        guard let kind, writer.startWriting() else { return false }
+        writer.startSession(atSourceTime: .zero)
+
+        func ready(_ input: AVAssetWriterInput) async -> Bool {
+            for _ in 0..<500 where !input.isReadyForMoreMediaData { try? await Task.sleep(nanoseconds: 10_000_000) }
+            return input.isReadyForMoreMediaData
+        }
+        // A second of picture, then the second of sound that goes with it.
+        var second = 0
+        while second * rate < samples.count {
+            var frame: CVPixelBuffer?
+            CVPixelBufferCreate(nil, side, side, kCVPixelFormatType_32BGRA, nil, &frame)
+            guard let frame, await ready(picture), frames.append(frame, withPresentationTime: CMTime(value: CMTimeValue(second), timescale: 1)) else { return false }
+            let piece = Array(samples[(second * rate)..<min((second + 1) * rate, samples.count)])
+            var block: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: piece.count * 4, blockAllocator: nil, customBlockSource: nil, offsetToData: 0,
+                                               dataLength: piece.count * 4, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+            guard let block else { return false }
+            piece.withUnsafeBytes { _ = CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: piece.count * 4) }
+            var buffer: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(allocator: nil, dataBuffer: block, formatDescription: kind, sampleCount: piece.count,
+                                                                 presentationTimeStamp: CMTime(value: CMTimeValue(second * rate), timescale: CMTimeScale(rate)), packetDescriptions: nil, sampleBufferOut: &buffer)
+            guard let buffer, await ready(sound), sound.append(buffer) else { return false }
+            second += 1
+        }
+        picture.markAsFinished()
+        sound.markAsFinished()
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in writer.finishWriting { done.resume() } }
+        return writer.status == .completed
+    }
+
     private static func form(_ fields: [(String, String)], file: (name: String, data: Data)?) -> (type: String, body: Data) {
         let boundary = "----dotspeak\(UUID().uuidString)"
         var body = Data()
@@ -226,6 +275,64 @@ enum ServeSelfTest {
 
     // MARK: - The server itself
 
+    /// A video handed to the recordings page: its sound is read, and with a model on this Mac it is written
+    /// down, kept, and saved in every way.
+    private static func recordings(_ spoken: [Float], said: String, length: Double, sound: URL, in scratch: URL, here: [Engine]) async {
+        let film = scratch.appendingPathComponent("the plan.mov")
+        let made = await Self.film(spoken, to: film)
+        let asset = AVURLAsset(url: film)
+        let pictures = ((try? await asset.loadTracks(withMediaType: .video)) ?? []).count
+        let read = (try? await Sound.samples(of: film)) ?? []
+        let loud = read.contains { abs($0) > 0.05 }
+        check(made && pictures == 1 && Recordings.takes(film), "recordings: a video with a picture and sound is one to write down")
+        check(abs(Double(read.count) / 16000 - length) < 0.5 && loud, String(format: "recordings: and its sound is read (%.1f s of %.1f s)", Double(read.count) / 16000, length))
+
+        let store = Recordings.shared
+        store.clear()
+        guard !here.isEmpty, case .success(let engine) = Desk.engine(for: nil) else {
+            store.take([film])
+            check(store.work == nil && store.entries.isEmpty && store.problem == "A model writes recordings down. Download one in Settings.", "recordings: with no model on this Mac, the page says to download one")
+            return
+        }
+        // How far the card says it is, each time it says so.
+        final class Seen: @unchecked Sendable { var shares: [Double] = [] }
+        let seen = Seen()
+        let watch = NotificationCenter.default.addObserver(forName: Recordings.changed, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { if let share = Recordings.shared.work?.share { seen.shares.append(share) } }
+        }
+        defer { NotificationCenter.default.removeObserver(watch) }
+        let began = Date()
+        store.take([film, sound])
+        check(store.work?.name == "the plan.mov" && store.work?.share == nil && store.waiting.count == 1, "recordings: the first of two is begun, and the other waits")
+        for _ in 0..<2400 where store.work != nil || !store.waiting.isEmpty { try? await Task.sleep(nanoseconds: 50_000_000) }
+        let kept = store.entries
+        let one = kept.last
+        note(String(format: "%@: a video and a sound file of %.0f s each written down in %.2f s: %@", engine.apiName, length, Date().timeIntervalSince(began), String((one?.text ?? "").prefix(80))))
+        check(kept.map(\.name) == ["the plan.wav", "the plan.mov"] && store.problem == nil, "recordings: both are written down, one after the other, newest first")
+        guard let one else { return }
+        check(EngineSelfTest.kept(said, in: one.text) >= 0.9 && abs(one.seconds - length) < 0.5 && one.words >= 100 && one.model == engine.title, "recordings: what is said in the video is what is kept (\(one.words) words)")
+        check(one.text.contains("\n\n") && !one.lines.isEmpty && one.lines.map(\.start) == one.lines.map(\.start).sorted() && (one.lines.last?.end ?? 99999) <= length + 0.6, "recordings: in paragraphs, with the lines of its subtitles in order and inside the sound")
+        // Each of the two goes from none of it to all of it, and never back.
+        let falls = zip(seen.shares, seen.shares.dropFirst()).filter { $1 < $0 }
+        check(seen.shares.first == 0 && seen.shares.last == 1 && falls.count == 1 && falls.first?.0 == 1 && falls.first?.1 == 0, "recordings: and the card was told how far each was, from none of it to all (\(seen.shares.map { String(Int($0 * 100)) }.joined(separator: " ")))")
+        check(FileManager.default.fileExists(atPath: film.path) && FileManager.default.fileExists(atPath: sound.path), "recordings: the files are left where they were")
+        let cues = { (text: String) in text.components(separatedBy: " --> ").count - 1 }
+        check(cues(Recordings.contents(of: one, as: .lines)) == one.lines.count && cues(Recordings.contents(of: one, as: .webLines)) == one.lines.count && Recordings.contents(of: one, as: .timedText).hasPrefix("[0:00] "), "recordings: it can be saved as subtitles a line at a time, and as text with times")
+        if engine.timesWords {
+            let each = Subtitles.each(one.timed)
+            let apart = zip(each, each.dropFirst()).allSatisfy { $0.end <= $1.start + 1e-6 }
+            check(one.timed.count >= 100 && cues(Recordings.contents(of: one, as: .words)) == one.timed.count && apart && each.allSatisfy { $0.end > $0.start }, "recordings: and a word at a time, no word on screen with the next (\(one.timed.count) words)")
+        } else {
+            check(one.timed.isEmpty && !Recordings.can(one, be: .words), "recordings: \(engine.apiName) times no words here, so a word at a time is not offered")
+        }
+
+        store.take([film, sound])
+        store.stop()
+        for _ in 0..<1200 where store.work != nil { try? await Task.sleep(nanoseconds: 50_000_000) }
+        check(store.work == nil && store.waiting.isEmpty && store.entries.count == 2 && store.problem == nil, "recordings: one that is stopped is not kept, and says nothing went wrong")
+        store.clear()
+    }
+
     private static func live() async {
         Preferences.shared.servesApps = true
         Preferences.shared.serverPort = 0
@@ -263,6 +370,8 @@ enum ServeSelfTest {
         try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
         let onDisk = scratch.appendingPathComponent("the plan.wav")
         try? clip.write(to: onDisk)
+
+        await recordings(spoken, said: said, length: length, sound: onDisk, in: scratch, here: here)
 
         if here.isEmpty {
             note("no models in this home: only what needs none is checked")

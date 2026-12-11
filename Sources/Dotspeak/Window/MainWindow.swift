@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 extension Notification.Name {
     /// Posted when the user's own words or saved texts change.
@@ -108,6 +109,7 @@ final class Sidebar: FlippedView {
 
     let rows: [NavRow] = [
         NavRow(.history, title: "Home", symbol: "house"),
+        NavRow(.recordings, title: "Recordings", symbol: "waveform"),
         NavRow(.dictionary, title: "Dictionary", symbol: "character.book.closed"),
         NavRow(.snippets, title: "Snippets", symbol: "text.quote"),
         NavRow(.settings, title: "Settings", symbol: "gearshape"),
@@ -132,7 +134,7 @@ final class Sidebar: FlippedView {
         }
         setup.action = { [weak self] in self?.onChoose(.welcome) }
         addSubview(setup)
-        for name in [History.changed, .entriesChanged, .shortcutsChanged, .trustChanged, .lookChanged] {
+        for name in [History.changed, Recordings.changed, .entriesChanged, .shortcutsChanged, .trustChanged, .lookChanged] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             }
@@ -196,11 +198,15 @@ final class Sidebar: FlippedView {
             let number: Int
             switch row.pane {
             case .history: number = History.shared.entries.count
+            case .recordings: number = Recordings.shared.entries.count
             case .dictionary: number = preferences.terms.count
             case .snippets: number = preferences.snippets.count
             default: number = 0
             }
-            row.count.stringValue = number > 0 ? "\(number)" : ""
+            let words = number > 0 ? "\(number)" : ""
+            // Told of every step of a recording being written: only a count that changed is drawn again.
+            guard row.count.stringValue != words else { continue }
+            row.count.stringValue = words
             row.redraw()
         }
         setup.isHidden = !Setup.missing
@@ -229,25 +235,34 @@ final class Sidebar: FlippedView {
 @MainActor
 final class RootView: FlippedView {
     enum Pane: Equatable {
-        case history, dictionary, snippets, settings, welcome
+        case history, recordings, dictionary, snippets, settings, welcome
     }
 
     let sidebar = Sidebar()
     let history = HistoryPane()
+    let recordings = RecordingsPane()
     let dictionary = EntryPane(.terms)
     let snippets = EntryPane(.snippets)
     let settings = SettingsPane()
     let welcome = WelcomePane()
     private let edge = CALayer.plain()
+    /// Lit round the window while a recording is held over it.
+    private let dropEdge = CALayer.plain()
     private(set) var pane: Pane = .history
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = Look.card.cg()
-        for view in [sidebar, history, dictionary, snippets, settings, welcome] as [NSView] { addSubview(view) }
+        for view in [sidebar, history, recordings, dictionary, snippets, settings, welcome] as [NSView] { addSubview(view) }
         edge.backgroundColor = RGB.white.cg(0.06)
         layer?.addSublayer(edge)
+        dropEdge.borderWidth = 2
+        dropEdge.cornerRadius = 12
+        dropEdge.zPosition = 20
+        dropEdge.opacity = 0
+        layer?.addSublayer(dropEdge)
+        registerForDraggedTypes([.fileURL] + NSFilePromiseReceiver.readableDraggedTypes.map { NSPasteboard.PasteboardType($0) })
         sidebar.onChoose = { [weak self] in self?.show($0) }
         welcome.onDone = { [weak self] in
             Preferences.shared.welcomed = true
@@ -283,6 +298,7 @@ final class RootView: FlippedView {
     func view(for pane: Pane) -> NSView {
         switch pane {
         case .history: return history
+        case .recordings: return recordings
         case .dictionary: return dictionary
         case .snippets: return snippets
         case .settings: return settings
@@ -296,12 +312,14 @@ final class RootView: FlippedView {
         sidebar.isHidden = pane == .welcome
         needsLayout = true
         history.isHidden = pane != .history
+        recordings.isHidden = pane != .recordings
         dictionary.isHidden = pane != .dictionary
         snippets.isHidden = pane != .snippets
         settings.isHidden = pane != .settings
         welcome.isHidden = pane != .welcome
         sidebar.refresh()
         if !history.isHidden { history.refresh() }
+        if !recordings.isHidden { recordings.refresh() }
         if !dictionary.isHidden { dictionary.refresh() }
         if !snippets.isHidden { snippets.refresh() }
         if !settings.isHidden { settings.refresh() }
@@ -312,13 +330,76 @@ final class RootView: FlippedView {
         super.layout()
         sidebar.frame = CGRect(x: 0, y: 0, width: Sidebar.width, height: bounds.height)
         let rest = CGRect(x: Sidebar.width, y: 0, width: bounds.width - Sidebar.width, height: bounds.height)
-        for view in [history, dictionary, snippets, settings] as [NSView] { view.frame = rest }
+        for view in [history, recordings, dictionary, snippets, settings] as [NSView] { view.frame = rest }
         welcome.frame = bounds
         withoutAnimation {
             edge.frame = CGRect(x: Sidebar.width - 1, y: 0, width: 1, height: bounds.height)
             edge.zPosition = 10
             edge.isHidden = sidebar.isHidden
+            dropEdge.frame = bounds.insetBy(dx: 1, dy: 1)
         }
+    }
+
+    // MARK: A recording dropped on the window
+
+    /// Whether what is held over the window is something to write down. A recording dragged out of an app
+    /// that has no file for it yet is a promise of one, and is taken on trust.
+    static func wanted(_ board: NSPasteboard) -> Bool {
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            return urls.contains(where: Recordings.takes)
+        }
+        guard let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver] else { return false }
+        return promises.contains { promise in
+            promise.fileTypes.contains { name in
+                guard let type = UTType(name) ?? UTType(filenameExtension: name) else { return false }
+                return Recordings.kinds.contains { type.conforms(to: $0) }
+            }
+        }
+    }
+
+    private func held(_ on: Bool) {
+        dropEdge.borderColor = Look.accent.cg(0.9)
+        dropEdge.glide("opacity", to: Float(on ? 1 : 0))
+        recordings.card.lit = on
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        // The introduction has the window to itself.
+        guard pane != .welcome, Self.wanted(sender.draggingPasteboard) else { return [] }
+        held(true)
+        return .copy
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        pane != .welcome && Self.wanted(sender.draggingPasteboard) ? .copy : []
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) { held(false) }
+    override func draggingEnded(_ sender: NSDraggingInfo) { held(false) }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        held(false)
+        let board = sender.draggingPasteboard
+        if let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            show(.recordings)
+            Recordings.shared.take(urls)
+            return true
+        }
+        guard let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver], !promises.isEmpty else { return false }
+        show(.recordings)
+        // The other app writes its file into a folder of Dotspeak's own, which is emptied once it is written down.
+        let folder = Recordings.inbox.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: Recordings.inbox.path)
+        for promise in promises {
+            promise.receivePromisedFiles(atDestination: folder, options: [:], operationQueue: .main) { url, problem in
+                MainActor.assumeIsolated {
+                    guard problem == nil else { return }
+                    Recordings.shared.take([url], borrowed: true)
+                }
+            }
+        }
+        return true
     }
 }
 

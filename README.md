@@ -26,7 +26,7 @@ The text goes in by paste. Whatever was on the clipboard is put back a moment la
 
 **Home** shows the key to hold, the microphone in use and how much you have dictated, then every dictation a day at a time.
 
-![Home: the key, the microphone and the words dictated, then each dictation with its time, its length and the app it was typed into](docs/home.png)
+![Home: a display of dots that says HOLD FN, the words dictated and the microphone, then each dictation with its time and the app it was typed into](docs/home.png)
 
 ## Who writes the words down
 
@@ -161,7 +161,7 @@ macOS also does something of its own when 🌐 is pressed: it changes the input 
 
 In a password field the text is copied and not typed.
 
-![Settings](docs/settings.png)
+![Settings, in six parts: General, Speech, Models, Text, Privacy and App](docs/settings.png)
 
 ## Privacy
 

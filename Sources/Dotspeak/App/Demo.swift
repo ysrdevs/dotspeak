@@ -104,12 +104,16 @@ enum Demo {
         case "recordings", "recordings-empty", "recordings-writing": pane = .recordings
         case "dictionary": pane = .dictionary
         case "snippets": pane = .snippets
-        case "settings", "settings-test": pane = .settings
+        case "settings", "settings-test", "settings-speech", "settings-models", "settings-text", "settings-privacy", "settings-app": pane = .settings
         case "welcome", "welcome-access", "welcome-models", "welcome-try": pane = .welcome
         default: pane = .history
         }
         if scene == "welcome-models" { pretendModels() }
         MainWindow.shared.show(pane)
+        // One part of Settings, by its name.
+        let part: [String: SettingsPane.Tab] = ["settings-test": .speech, "settings-speech": .speech, "settings-models": .models,
+                                                "settings-text": .text, "settings-privacy": .privacy, "settings-app": .app]
+        if let tab = part[scene] { MainWindow.shared.root.settings.go(to: tab) }
         // The microphone test while it runs, with a made-up voice.
         if scene == "settings-test" { MicTest.shared.begin() }
         if scene == "welcome-access" { MainWindow.shared.root.welcome.go(to: .access, moving: false) }

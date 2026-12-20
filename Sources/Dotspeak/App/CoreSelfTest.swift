@@ -1390,6 +1390,17 @@ enum CoreSelfTest {
         window.show(.settings)
         root.layoutSubtreeIfNeeded()
         let settings = root.settings
+        check(settings.tab == .general && settings.tabs.selected == 0 && settings.tabs.items.map(\.title) == ["General", "Speech", "Models", "Text", "Privacy", "App"]
+              && settings.tabs.items[0].selected && !settings.tabs.items[1].selected, "settings: it is in six parts, and opens on the first")
+        let keysSheet = settings.hold.superview?.superview, accessSheet = settings.globe.superview?.superview
+        check(keysSheet?.isHidden == false && accessSheet?.isHidden == true && settings.tab(of: settings.globe.superview as? SettingRow) == .privacy
+              && settings.tab(of: settings.hold.superview as? SettingRow) == .general && settings.tab(of: settings.modelRows[.nano]) == .models, "settings: only the rows of the part that is chosen are shown")
+        check(settings.tabs.items[4].accessibilityPerformPress() && settings.tab == .privacy && settings.tabs.selected == 4 && settings.tabs.items[4].selected && !settings.tabs.items[0].selected
+              && keysSheet?.isHidden == true && accessSheet?.isHidden == false, "settings: choosing another part shows its rows in their place")
+        root.layoutSubtreeIfNeeded()
+        check(SettingsPane.Tab.allCases.allSatisfy { settings.height(of: $0) > 0 && settings.height(of: $0) <= settings.bounds.height - settings.top }, "settings: no part is longer than the window")
+        settings.go(to: .general)
+        check(settings.tab == .general && keysSheet?.isHidden == false && accessSheet?.isHidden == true, "settings: and back")
         check(settings.hold.title == "fn 🌐" && settings.field.words == "⌃⌥Space" && settings.language.title == "Mac's Language" && settings.microphone.title == "Mac's Choice", "settings: the choices are shown as they stand")
         check(settings.micAccess.words == "Allowed" && settings.keyAccess.words == "Allowed" && settings.globe.words == "Free" && settings.globe.superview?.isHidden == false, "settings: so are the permissions")
         settings.choose(.rightOption)

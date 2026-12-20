@@ -90,7 +90,9 @@ final class DropHead: FlippedView {
         switch move {
         case .choose: Recordings.shared.choose()
         case .stop: Recordings.shared.stop()
-        case .settings: MainWindow.shared.show(.settings)
+        case .settings:
+            MainWindow.shared.show(.settings)
+            MainWindow.shared.root.settings.go(to: .models)
         }
     }
 

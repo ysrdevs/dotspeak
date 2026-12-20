@@ -1163,13 +1163,155 @@ final class MicTestControl: FlippedView {
 
 /// Everything that can be chosen: one column of rows, a group under each heading.
 @MainActor
+/// One part of a page, named in the strip under the display: a lamp and a word.
+final class TabItem: HoverView {
+    let title: String
+    private let lamp = CALayer.plain()
+    private let label = Make.label(size: 11, weight: .semibold, color: Look.tertiary)
+    var onClick: () -> Void = {}
+    var selected = false { didSet { if selected != oldValue { redraw() } } }
+
+    static let height: CGFloat = 26
+    /// Room on either side of the word, so there is more to click than the word.
+    static let side: CGFloat = 10
+    /// Where the lamp's middle is, from the item's left.
+    static let lampX: CGFloat = side + 3
+
+    init(_ title: String) {
+        self.title = title
+        super.init(frame: .zero)
+        wantsLayer = true
+        lamp.cornerRadius = 3
+        lamp.backgroundColor = Look.off.cg()
+        layer?.addSublayer(lamp)
+        addSubview(label)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel(title)
+        redraw()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// The width the lamp and the word need.
+    var fitting: CGFloat { Self.side * 2 + 14 + ceil(Make.caps(title).size().width) }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func mouseDown(with event: NSEvent) { onClick() }
+    override func hoverChanged() { redraw() }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClick()
+        return true
+    }
+
+    override func layout() {
+        super.layout()
+        withoutAnimation { lamp.frame = CGRect(x: Self.lampX - 3, y: (bounds.height / 2).rounded() - 3, width: 6, height: 6) }
+        label.frame = CGRect(x: Self.side + 14, y: ((bounds.height - 14) / 2).rounded(), width: bounds.width - Self.side - 12, height: 14)
+    }
+
+    func redraw() {
+        label.attributedStringValue = Make.caps(title, color: selected || hovering ? Look.text : Look.tertiary)
+    }
+}
+
+/// The parts of a page side by side, as the side bar has the pages: the one that is chosen has the light in
+/// its lamp, and the light travels there from the one before.
+final class Tabs: FlippedView {
+    let items: [TabItem]
+    var onChoose: (Int) -> Void = { _ in }
+    private let chosen = CALayer.plain()
+    private final class Above: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override var isFlipped: Bool { true }
+    }
+    private let above = Above()
+
+    init(_ titles: [String]) {
+        items = titles.map { TabItem($0) }
+        super.init(frame: .zero)
+        chosen.cornerRadius = 3
+        chosen.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
+        for (index, item) in items.enumerated() {
+            item.onClick = { [weak self] in self?.onChoose(index) }
+            item.selected = index == 0
+            addSubview(item)
+        }
+        above.wantsLayer = true
+        above.layer?.addSublayer(chosen)
+        addSubview(above)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    var selected = 0 {
+        didSet {
+            for (index, item) in items.enumerated() { item.selected = index == selected }
+            if selected != oldValue { mark(moving: true) }
+        }
+    }
+
+    /// The width all of them need, the room at both ends counted.
+    var fitting: CGFloat { items.reduce(0) { $0 + $1.fitting } }
+
+    private func mark(moving: Bool) {
+        withoutAnimation { chosen.backgroundColor = Look.accent.cg() }
+        guard items.indices.contains(selected), items[selected].frame.width > 0 else { return }
+        let item = items[selected]
+        let place = CGPoint(x: item.frame.minX + TabItem.lampX, y: item.frame.midY.rounded())
+        if moving, Motion.on {
+            chosen.settle("position", to: NSValue(point: place), stiffness: 560, damping: 36)
+        } else if chosen.position != place {
+            withoutAnimation {
+                chosen.removeAnimation(forKey: "settle.position")
+                chosen.position = place
+            }
+        }
+    }
+
+    /// The colour the dots are lit in has changed.
+    func relight() { withoutAnimation { chosen.backgroundColor = Look.accent.cg() } }
+
+    override func layout() {
+        super.layout()
+        var x: CGFloat = 0
+        for item in items {
+            item.frame = CGRect(x: x, y: 0, width: item.fitting, height: bounds.height)
+            x += item.fitting
+        }
+        above.frame = bounds
+        mark(moving: false)
+    }
+}
+
 final class SettingsPane: Page {
-    let version = Make.label(size: 12, color: Look.secondary)
-    /// Whether this is the newest version, when that is known.
-    let state = Make.label(size: 12, color: Look.secondary)
+    /// The parts Settings is in. One is shown at a time, so no part is longer than the window.
+    enum Tab: Int, CaseIterable {
+        case general, speech, models, text, privacy, app
+
+        var title: String {
+            switch self {
+            case .general: return "General"
+            case .speech: return "Speech"
+            case .models: return "Models"
+            case .text: return "Text"
+            case .privacy: return "Privacy"
+            case .app: return "App"
+            }
+        }
+    }
+
+    let tabs = Tabs(Tab.allCases.map(\.title))
+    /// The version, at the strip's right where there is room for it.
+    let version = Make.label(size: 12, color: Look.tertiary)
     private let scroll: NSScrollView
     private let page = FlippedView()
-    private var groups: [(heading: NSTextField, rows: [SettingRow])] = []
+    /// One sheet for each part, with its rows on it.
+    private var sheets: [Tab: FlippedView] = [:]
+    private var groups: [(tab: Tab, heading: NSTextField, rows: [SettingRow])] = []
+    /// The part that is shown.
+    private(set) var tab: Tab = .general
+    private var updatesRow: SettingRow?
 
     override var word: String { "SETTINGS" }
 
@@ -1305,9 +1447,18 @@ final class SettingsPane: Page {
     override init(frame: CGRect) {
         scroll = Page.scroller(page)
         super.init(frame: frame)
-        state.alignment = .right
-        for view in [version, state, scroll] as [NSView] { addSubview(view) }
+        version.alignment = .right
+        for view in [tabs, version, scroll] as [NSView] { addSubview(view) }
         version.stringValue = "\(App.name) \(App.version)"
+        for tab in Tab.allCases {
+            let sheet = FlippedView()
+            sheet.isHidden = tab != self.tab
+            sheets[tab] = sheet
+            page.addSubview(sheet)
+        }
+        tabs.onChoose = { [weak self] index in
+            if let tab = Tab(rawValue: index) { self?.go(to: tab) }
+        }
 
         hold.action = { [weak self] button in
             Make.popUp(HoldKey.allCases.map { key in
@@ -1320,7 +1471,7 @@ final class SettingsPane: Page {
         shortcutRow = shortcutLine
         let fixLine = SettingRow("Fix the last dictation", control: fixField)
         fixRow = fixLine
-        add("Keys", [holdLine, shortcutLine, fixLine])
+        add(.general, "Keys", [holdLine, shortcutLine, fixLine])
 
         language.action = { [weak self] button in
             Make.popUp(self?.languageItems() ?? [], under: button)
@@ -1343,7 +1494,7 @@ final class SettingsPane: Page {
         micTest.button.action = { MicTest.shared.toggle() }
         MicTest.shared.onChange = { [weak self] in self?.showMicTest() }
         MicTest.shared.onLevel = { [weak self] level in self?.micTest.meter.hear([level], each: 0.06) }
-        add("Speech", [
+        add(.speech, "Speech", [
             engineLine,
             languageLine,
             microphoneLine,
@@ -1377,10 +1528,15 @@ final class SettingsPane: Page {
                 }
             }, under: button)
         }
+        // What times each word of the Transcribe models: a download as well, offered once one of them is here.
+        clock.action = { [weak self] in self?.moveClock() }
+        let clockLine = SettingRow("Word times", control: clock)
+        clockRow = clockLine
+        lines.append(clockLine)
         let restsLine = SettingRow("Keep in memory", detail: Rest.detail(Preferences.shared.restsAfter), control: rests)
         restsRow = restsLine
         lines.append(restsLine)
-        add("Models", lines)
+        add(.models, "Models", lines)
 
         cleans.onChange = { [weak self] on in
             Preferences.shared.cleansUp = on
@@ -1411,7 +1567,7 @@ final class SettingsPane: Page {
         editsRow = editsLine
         commands.onChange = { Preferences.shared.obeysCommands = $0 }
         spaces.onChange = { Preferences.shared.spacesBefore = $0 }
-        add("Text", [
+        add(.text, "Text", [
             SettingRow("Tidy what was heard", detail: "No “um”, capitals and spaces put right", control: cleans),
             polishLine,
             toneLine,
@@ -1438,12 +1594,12 @@ final class SettingsPane: Page {
         }
         let space = SettingRow("On this Mac", control: clearAll)
         historyRow = space
-        add("History", [SettingRow("Keep the last", detail: "Words only, no sound", control: keep), space])
+        add(.privacy, "History", [SettingRow("Keep the last", detail: "Words only, no sound", control: keep), space])
 
         // What macOS has been asked, and what it said. Each button asks only when pressed.
         let globeLine = SettingRow("The 🌐 key", detail: "What macOS does when it is pressed", control: globe)
         globeRow = globeLine
-        add("Permissions", [
+        add(.privacy, "Permissions", [
             SettingRow("Microphone", detail: "To hear you", control: micAccess),
             SettingRow("Accessibility", detail: "For the held key and for typing", control: keyAccess),
             globeLine,
@@ -1472,13 +1628,17 @@ final class SettingsPane: Page {
         }
         let loginLine = SettingRow("Open at login", control: login)
         loginRow = loginLine
-        add("Dotspeak", [
+        add(.general, "Look", [
             SettingRow("Pill at the bottom", detail: "Off puts it under the menu bar", control: bottom),
             SettingRow("Words as you speak", detail: "A panel with the words, not the pill", control: words),
-            loginLine,
             SettingRow("Colour", control: strip),
+        ])
+        let updatesLine = SettingRow("Updates", detail: version.stringValue, control: check)
+        updatesRow = updatesLine
+        add(.app, App.name, [
+            loginLine,
             SettingRow("Look for updates daily", control: updates),
-            SettingRow("Updates", control: check),
+            updatesLine,
             SettingRow("Introduction", control: intro),
         ])
 
@@ -1504,12 +1664,9 @@ final class SettingsPane: Page {
         }
         let serveLine = SettingRow("Local server", control: serve)
         let copyLine = SettingRow("Set up a tool", detail: "Address, token, ready commands", control: copy)
-        clock.action = { [weak self] in self?.moveClock() }
-        let clockLine = SettingRow("Word times", control: clock)
         serveRow = serveLine
         copyRow = copyLine
-        clockRow = clockLine
-        add("Other apps", [serveLine, copyLine, clockLine])
+        add(.app, "Other apps", [serveLine, copyLine])
 
         for name in [Notification.Name.shortcutsChanged, .trustChanged, History.changed, Models.changed, LocalServer.changed] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -1520,11 +1677,33 @@ final class SettingsPane: Page {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    private func add(_ heading: String, _ rows: [SettingRow]) {
+    private func add(_ tab: Tab, _ heading: String, _ rows: [SettingRow]) {
         let label = Make.heading(heading)
-        rows.forEach { page.addSubview($0) }
-        page.addSubview(label)
-        groups.append((label, rows))
+        rows.forEach { sheets[tab]?.addSubview($0) }
+        sheets[tab]?.addSubview(label)
+        groups.append((tab, label, rows))
+    }
+
+    /// Shows one part, from its top.
+    func go(to tab: Tab) {
+        guard tab != self.tab else { return }
+        // The microphone test is on one part only: nothing goes on listening behind another.
+        if self.tab == .speech { MicTest.shared.stop() }
+        self.tab = tab
+        tabs.selected = tab.rawValue
+        for (other, sheet) in sheets { sheet.isHidden = other != tab }
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
+    /// How tall a part is, with the rows it has now.
+    func height(of tab: Tab) -> CGFloat { sheets[tab]?.frame.height ?? 0 }
+
+    /// The part a row is on.
+    func tab(of row: SettingRow?) -> Tab? {
+        groups.first { group in group.rows.contains { $0 === row } }?.tab
     }
 
     func choose(_ key: HoldKey) {
@@ -1864,7 +2043,9 @@ final class SettingsPane: Page {
         clockRow?.progress = models.isFetchingWordFiles ? models.wordsProgress ?? 0 : nil
         clock.title = (timing?.move ?? .download).rawValue
         for (accent, swatch) in colours { swatch.isOn = preferences.accent == accent }
-        self.state.stringValue = Self.updateWords(waiting: Updates.waitingVersion, current: Updates.model.phase == .current)
+        let newest = Self.updateWords(waiting: Updates.waitingVersion, current: Updates.model.phase == .current)
+        updatesRow?.detail.stringValue = newest.isEmpty ? version.stringValue : "\(version.stringValue) · \(newest)"
+        tabs.relight()
         groups.forEach { group in group.rows.forEach { $0.needsLayout = true } }
         needsLayout = true
     }
@@ -1873,25 +2054,41 @@ final class SettingsPane: Page {
         super.layout()
         placeHead()
         let right = bounds.width - Look.edge
-        version.frame = CGRect(x: Look.edge, y: inStrip(16), width: 260, height: 16)
-        state.frame = CGRect(x: right - 260, y: inStrip(16), width: 260, height: 16)
+        // The first lamp stands where the lamps of the rows do.
+        let wide = tabs.fitting
+        tabs.frame = CGRect(x: Look.edge - TabItem.side, y: inStrip(TabItem.height), width: wide, height: TabItem.height)
+        // The version only where it does not crowd them.
+        let after = tabs.frame.maxX + 16
+        let needs = ceil(version.attributedStringValue.size().width) + 6
+        version.isHidden = right - after < needs
+        version.frame = CGRect(x: right - needs, y: inStrip(16), width: needs, height: 16)
         scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0))
         // One column. Where there is little room the few words about a row go under its name.
         let stacked = bounds.width < 640
-        var y = HistoryPane.Plan.lead
-        for group in groups {
-            let shown = group.rows.filter { !$0.isHidden }
-            group.heading.isHidden = shown.isEmpty
-            guard !shown.isEmpty else { continue }
-            group.heading.frame = CGRect(x: Look.edge, y: y + 7, width: bounds.width - Look.edge * 2, height: 14)
-            y += 28
-            for row in shown {
-                row.stacked = stacked
-                row.frame = CGRect(x: 0, y: y, width: bounds.width, height: row.height)
-                y += row.height
+        var tall: CGFloat = 0
+        for tab in Tab.allCases {
+            let parts = groups.filter { $0.tab == tab }
+            var y = HistoryPane.Plan.lead
+            for group in parts {
+                let shown = group.rows.filter { !$0.isHidden }
+                // A part that is one group needs no heading: its name is the lit one above.
+                let headed = parts.count > 1 && !shown.isEmpty
+                group.heading.isHidden = !headed
+                guard !shown.isEmpty else { continue }
+                if headed {
+                    group.heading.frame = CGRect(x: Look.edge, y: y + 7, width: bounds.width - Look.edge * 2, height: 14)
+                    y += 28
+                }
+                for row in shown {
+                    row.stacked = stacked
+                    row.frame = CGRect(x: 0, y: y, width: bounds.width, height: row.height)
+                    y += row.height
+                }
+                y += 4
             }
-            y += 4
+            sheets[tab]?.frame = CGRect(x: 0, y: 0, width: bounds.width, height: y + 20)
+            if tab == self.tab { tall = y + 20 }
         }
-        page.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(y + 20, scroll.frame.height))
+        page.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(tall, scroll.frame.height))
     }
 }

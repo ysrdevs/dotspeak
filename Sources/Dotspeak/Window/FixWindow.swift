@@ -27,15 +27,27 @@ final class FixWindow: NSObject, NSWindowDelegate {
     /// One changed word, and whether it goes to the dictionary.
     final class LearnRow: FlippedView {
         let change: Fixes.Change
-        let words = Make.label(size: 12.5, color: Look.label)
+        let words = Make.label(size: 14, color: Look.text)
         let keep: DotSwitch
+        private let rule = Make.rule()
+        /// The last one has the window's own line under it.
+        var ruled = true { didSet { rule.isHidden = !ruled } }
+
+        static let height: CGFloat = Look.rowHeight
 
         init(_ change: Fixes.Change) {
             self.change = change
             keep = DotSwitch(change.likely, help: "Add to the dictionary")
             super.init(frame: .zero)
-            words.stringValue = "\(change.heard)  →  \(change.write)"
+            wantsLayer = true
+            layer?.addSublayer(rule)
+            // What was heard is quieter than what it is written as.
+            let line = NSMutableAttributedString(string: change.heard, attributes: [.foregroundColor: Look.tertiary.ns(), .font: Look.font(14)])
+            line.append(NSAttributedString(string: "  →  ", attributes: [.foregroundColor: Look.tertiary.ns(), .font: Look.font(14)]))
+            line.append(NSAttributedString(string: change.write, attributes: [.foregroundColor: Look.text.ns(), .font: Look.font(14)]))
+            words.attributedStringValue = line
             words.lineBreakMode = .byTruncatingTail
+            setAccessibilityLabel("\(change.heard) becomes \(change.write)")
             addSubview(words)
             addSubview(keep)
         }
@@ -44,20 +56,23 @@ final class FixWindow: NSObject, NSWindowDelegate {
 
         override func layout() {
             super.layout()
-            keep.frame.origin = CGPoint(x: bounds.width - keep.frame.width, y: ((bounds.height - keep.frame.height) / 2).rounded())
-            words.frame = CGRect(x: 0, y: ((bounds.height - 17) / 2).rounded(), width: bounds.width - keep.frame.width - 12, height: 17)
+            keep.frame.origin = CGPoint(x: bounds.width - keep.frame.width, y: ((bounds.height - 1 - keep.frame.height) / 2).rounded())
+            words.frame = CGRect(x: 0, y: ((bounds.height - 1 - 18) / 2).rounded(), width: bounds.width - keep.frame.width - 12, height: 18)
+            withoutAnimation { rule.frame = CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1) }
         }
     }
 
     private let panel: Panel
     let root = FlippedView()
-    let title = Make.label("Fix the Dictation", size: 14, weight: .semibold, color: Look.text)
-    let facts = Make.label(size: 11.5, color: Look.tertiary)
+    /// The window's display: what this is, and the app the words were typed in.
+    let board = Board(pitch: 4, rows: 11)
+    let facts = Make.label(size: 12, color: Look.secondary)
     let box = FieldBox(placeholder: "The text", lines: 6)
-    let heading = Make.label("ADD TO THE DICTIONARY", size: 10, weight: .semibold, color: Look.tertiary)
-    let hint = Make.label("So they are written your way from now on", size: 11.5, color: Look.tertiary)
+    let heading = Make.heading("Add to the dictionary")
+    let hint = Make.label("Written your way from now on", size: 12, color: Look.tertiary)
+    private let foot = Make.rule()
     let cancel = QuietButton("Cancel")
-    let done = PillButton("Done")
+    let done = LitButton("Done")
     private(set) var rows: [LearnRow] = []
     private(set) var entry: Entry?
     /// Whether the text is also put right where it was typed: only the last dictation is, and only when
@@ -83,8 +98,13 @@ final class FixWindow: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.close() }
         panel.onDone = { [weak self] in self?.finish() }
-        for view in [title, facts, box, heading, hint, cancel, done] as [NSView] { root.addSubview(view) }
-        box.field.font = Look.font(13.5)
+        root.wantsLayer = true
+        root.layer?.backgroundColor = Look.card.cg()
+        root.layer?.addSublayer(foot)
+        board.inset = 11
+        for view in [board, facts, box, heading, hint, cancel, done] as [NSView] { root.addSubview(view) }
+        hint.alignment = .right
+        box.field.font = Look.font(14)
         box.onChange = { [weak self] in self?.reread() }
         cancel.action = { [weak self] in self?.close() }
         done.action = { [weak self] in self?.finish() }
@@ -114,7 +134,8 @@ final class FixWindow: NSObject, NSWindowDelegate {
         self.inPlace = inPlace
         self.target = inPlace ? (target ?? NSWorkspace.shared.frontmostApplication) : nil
         if self.target?.bundleIdentifier == Bundle.main.bundleIdentifier { self.target = nil }
-        facts.stringValue = entry.app.isEmpty ? "Change what is wrong, and it is put right." : "Typed in \(entry.app). Change what is wrong, and it is put right."
+        board.set("FIX", side: Self.side(for: entry.app))
+        facts.stringValue = "Change what is wrong, and it is put right."
         box.text = entry.text
         reread()
         if MainWindow.offScreen {
@@ -159,28 +180,37 @@ final class FixWindow: NSObject, NSWindowDelegate {
         layOut()
     }
 
+    /// The app's name as the display writes it: capitals, and nothing the dots have no shape for.
+    static func side(for app: String) -> String {
+        let name = app.uppercased().filter { $0 == " " || DotFont.has($0) }
+        return name.count > 16 ? "" : name.trimmingCharacters(in: .whitespaces)
+    }
+
     private func layOut() {
-        let inset: CGFloat = 20, width = Self.width - inset * 2
-        title.frame = CGRect(x: inset, y: 34, width: width, height: 19)
-        facts.frame = CGRect(x: inset, y: 56, width: width, height: 16)
-        box.frame = CGRect(x: inset, y: 84, width: width, height: 118)
-        var y = box.frame.maxY + 16
+        let inset: CGFloat = 22, width = Self.width - inset * 2
+        board.frame = CGRect(x: 0, y: 0, width: Self.width, height: board.tall)
+        facts.frame = CGRect(x: inset, y: board.tall + 16, width: width, height: 16)
+        box.frame = CGRect(x: inset, y: facts.frame.maxY + 12, width: width, height: 118)
+        var y = box.frame.maxY + 20
         heading.isHidden = rows.isEmpty
         hint.isHidden = rows.isEmpty
         if !rows.isEmpty {
-            heading.frame = CGRect(x: inset, y: y, width: width, height: 13)
-            y += 20
+            heading.frame = CGRect(x: inset, y: y, width: 200, height: 14)
+            hint.frame = CGRect(x: inset + 200, y: y - 1, width: width - 200, height: 16)
+            y += 14 + 6
+            rows.last?.ruled = false
             for row in rows {
-                row.frame = CGRect(x: inset, y: y, width: width, height: 30)
-                y += 30
+                row.frame = CGRect(x: inset, y: y, width: width, height: LearnRow.height)
+                y += LearnRow.height
             }
-            hint.frame = CGRect(x: inset, y: y + 2, width: width, height: 16)
-            y += 30
+            y += 8
         }
-        let doneWidth = max(done.fitting, 76)
-        done.frame = CGRect(x: Self.width - inset - doneWidth, y: y, width: doneWidth, height: PillButton.height)
-        cancel.frame = CGRect(x: done.frame.minX - 8 - cancel.frame.width, y: y, width: cancel.frame.width, height: PillButton.height)
-        let height = y + PillButton.height + inset
+        withoutAnimation { foot.frame = CGRect(x: 0, y: y, width: Self.width, height: 1) }
+        y += 1 + 11
+        let doneWidth = max(done.fitting, 72), cancelWidth = max(cancel.fitting, 72)
+        done.frame = CGRect(x: Self.width - inset - doneWidth, y: y, width: doneWidth, height: LitButton.height)
+        cancel.frame = CGRect(x: done.frame.minX - 8 - cancelWidth, y: y, width: cancelWidth, height: QuietButton.height)
+        let height = y + LitButton.height + 11
         var frame = panel.frame
         let grown = height - (panel.contentView?.frame.height ?? height)
         frame.size.height += grown

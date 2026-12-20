@@ -321,6 +321,36 @@ enum CoreSelfTest {
         check(HudView.said(typedIt, live: false) == nil && HudView.said(typedIt, live: true) == typedIt && HudView.said(Dictation.Message(title: "COPIED", detail: "Paste it with ⌘V", good: true), live: false) != nil, "pill: it does not stay to say the words were typed, and does to say they were copied")
         check(HudView.size.width >= 14 + MeterView.size.width + 12 + CGFloat("NOTHING HEARD".count * 6) * Look.displayPitch + 8 + 29 * Look.displayPitch + 14, "panel: its longest word fits beside the clock")
         check(Hud.shared.panel.ignoresMouseEvents && !Hud.shared.panel.canBecomeKey && Hud.shared.panel.styleMask.contains(.nonactivatingPanel), "panel: it never takes the pointer or the keyboard")
+
+        // The meter follows the voice: quickly up, slowly down, a column further along many times a second.
+        var track = VoiceTrack(columns: 8)
+        track.hear([1], each: 0.5)
+        track.step(1.0 / 120)
+        let first = track.level
+        for _ in 0..<11 { track.step(1.0 / 120) }
+        check(first > 0.15 && first < 0.4 && track.level > 0.9 && track.levels.last == track.level, "meter: it is pulled towards the voice a little every frame, and is there in a tenth of a second")
+        track.hear([0], each: 0.5)
+        for _ in 0..<12 { track.step(1.0 / 120) }
+        check(track.level > 0.4 && track.level < 0.6, "meter: and falls more slowly than it rises")
+        var along = VoiceTrack(columns: 40), slower = VoiceTrack(columns: 40)
+        along.hear([1], each: 1)
+        slower.hear([1], each: 1)
+        for _ in 0..<60 { along.step(1.0 / 120) }
+        for _ in 0..<30 { slower.step(1.0 / 60) }
+        let moved = along.levels.filter { $0 > 0 }.count
+        check((13...14).contains(moved) && slower.levels.filter { $0 > 0 }.count == moved, "meter: the voice moves along at its own pace, whatever the screen's")
+        var late = VoiceTrack(columns: 4)
+        late.hear([Float](repeating: 1, count: 50) + [0], each: 0.02)
+        late.step(VoiceTrack.behind + 0.05)
+        check(late.target == 0, "meter: it never falls far behind the voice")
+        if let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1), let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600) {
+            buffer.frameLength = 1600
+            if let samples = buffer.floatChannelData?[0] {
+                for i in 0..<1600 { samples[i] = i < 800 ? 0 : (i % 2 == 0 ? 0.25 : -0.25) }
+            }
+            let heard = Listener.levels(buffer)
+            check(heard.levels.count == 5 && abs(heard.each - 0.02) < 0.0001 && heard.levels[0] == 0 && heard.levels[4] > 0.9, "meter: a buffer of sound is heard as a level for each fiftieth of a second")
+        }
     }
 
     // MARK: The clipboard
@@ -328,8 +358,9 @@ enum CoreSelfTest {
     /// The models leave memory when nothing is dictated for a while.
     private static func resting() async {
         // How long the models stay in memory.
-        check(Preferences.shared.restsAfter == 300 && Rest.choices == [60, 300, 1800, 0], "rest: models stay five minutes after the last dictation unless told otherwise")
-        check(Rest.choices.map(Rest.words) == ["1 minute", "5 minutes", "30 minutes", "Always"] && Rest.detail(300) == "After the last dictation" && Rest.detail(0) == "The models stay loaded",
+        check(Preferences.shared.restsAfter == Rest.automatic && Rest.choices == [Rest.automatic, 60, 300, 1800, 0], "rest: models stay while the Mac is in use unless told otherwise")
+        check(Rest.choices.map(Rest.words) == ["Automatic", "1 minute", "5 minutes", "30 minutes", "Always"] && Rest.detail(Rest.automatic) == "While this Mac is in use"
+              && Rest.detail(300) == "After the last dictation" && Rest.detail(0) == "The models stay loaded",
               "rest: Settings says each choice in a word or two")
         Rest.pace = 0.05
         Rest.used()
@@ -348,6 +379,65 @@ enum CoreSelfTest {
         Rest.used()
         await wait(0.15)
         check(!Rest.resting, "rest: told to stay always, they stay")
+        // Automatic: they stay for as long as somebody is at the Mac.
+        let real = (Rest.untouched, Rest.alone, Rest.glance, Rest.brief, Rest.calm)
+        let since = Rest.untouched()
+        check(since >= 0 && since.isFinite, "rest: macOS says how long ago this Mac was last touched")
+        var idle = 0.0
+        Rest.untouched = { idle }
+        (Rest.alone, Rest.glance, Rest.brief, Rest.calm) = (0.2, 0.05, 0.1, 0.3)
+        Rest.pace = Double(Rest.automatic)
+        Rest.used()
+        await wait(0.35)
+        check(!Rest.resting, "rest: automatic, the Mac in use, they stay however long ago the last dictation was")
+        idle = 5
+        await wait(0.35)
+        let alone = Rest.resting && Rest.cause == .away
+        idle = 0
+        await wait(0.2)
+        check(alone && !Rest.resting, "rest: automatic, the Mac left alone they are let go, and are back when it is touched again")
+        Recordings.shared.pretend(Recordings.Work(name: "long.m4a", share: 0.2))
+        idle = 5
+        await wait(0.35)
+        let working = !Rest.resting
+        Recordings.shared.pretend(nil)
+        await wait(0.35)
+        let onceWritten = Rest.resting && Rest.cause == .away
+        idle = 0
+        await wait(0.2)
+        check(working && onceWritten && !Rest.resting, "rest: automatic, a recording being written keeps them though the Mac is left alone")
+        Rest.memory(short: true)
+        let short = Rest.resting && Rest.cause == .pressure
+        Rest.memory(short: false)
+        await wait(0.15)
+        let soon = Rest.resting
+        await wait(0.3)
+        check(short && soon && !Rest.resting, "rest: automatic, macOS short of memory they are let go, and are back when there is room, though not at once")
+        Rest.memory(short: true)
+        Rest.wake()
+        let borrowed = !Rest.resting
+        await wait(0.25)
+        let returned = Rest.resting && Rest.cause == .pressure
+        Rest.wake()
+        Rest.memory(short: false)
+        await wait(0.25)
+        check(borrowed && returned && !Rest.resting, "rest: automatic and short of memory, the key has them for the dictation and a moment after, and with room again they stay")
+        idle = 5
+        await wait(0.35)
+        Rest.memory(short: true)
+        idle = 0
+        await wait(0.2)
+        let waits = Rest.resting && Rest.cause == .pressure
+        Rest.memory(short: false)
+        await wait(0.1)
+        check(waits && !Rest.resting, "rest: automatic, back at a Mac that is short of memory they wait for room")
+        Rest.pace = 300
+        Rest.used()
+        Rest.memory(short: true)
+        let told = !Rest.resting
+        Rest.memory(short: false)
+        check(told, "rest: told how long, they stay that long whatever memory there is")
+        (Rest.untouched, Rest.alone, Rest.glance, Rest.brief, Rest.calm) = real
         Rest.pace = nil
         Rest.used()
 
@@ -731,7 +821,7 @@ enum CoreSelfTest {
         check(AboutWindow.versionWords.hasPrefix("Version \(App.version)") && window.version.stringValue == AboutWindow.versionWords && window.licence.stringValue.contains("MIT"),
               "about: with the version and the licence")
         check(App.website.absoluteString == "https://dotspeak.app" && App.sourcePage.absoluteString == "https://github.com/ysrdevs/dotspeak", "about: and where the app and its source are")
-        check(window.root.subviews.allSatisfy { $0.frame.maxX <= AboutWindow.width - 12 && $0.frame.maxY <= window.root.frame.height }, "about: everything is inside the window")
+        check(window.board.word == App.name.uppercased() && window.board.side == App.version && window.root.subviews.allSatisfy { ($0 === window.board || $0.frame.maxX <= AboutWindow.width - 12) && $0.frame.maxY <= window.root.frame.height }, "about: everything is inside the window")
         window.close()
         check(!window.isOpen, "about: and closes")
     }
@@ -1068,7 +1158,7 @@ enum CoreSelfTest {
         check(HistoryRow.facts(for: Entry(date: Demo.clock, text: "A b", heard: "a b", app: "Mail", seconds: 6, words: 12)) == "\(Words.time(Demo.clock)) · Mail · 12 words · 6 s", "history: a line of facts reads the time · Mail · 12 words · 6 s")
         check(Words.day(Demo.clock, now: Demo.clock) == "Today" && Words.day(Demo.clock.addingTimeInterval(-26 * 3600), now: Demo.clock) == "Yesterday", "history: a day is Today, Yesterday or its date")
         check(History.speed([Entry(date: Demo.clock, text: "", heard: "", app: "", seconds: 30, words: 60)]) == 120 && History.speed([]) == nil, "history: the speed is words a minute, and nothing with nothing dictated")
-        check(HomeCard.stats(words: 95, speed: 71) == ("95 words", "71 a minute") && HomeCard.stats(words: 0, speed: nil).speed == "Dictated", "home: the card says how much was dictated and how fast")
+        check(HomeHead.stats(words: 95, speed: 71) == ("95 words", "71 a minute") && HomeHead.stats(words: 0, speed: nil).speed == "Dictated", "home: the card says how much was dictated and how fast")
     }
 
     // MARK: Recordings
@@ -1134,7 +1224,7 @@ enum CoreSelfTest {
         Preferences.shared.historyLimit = 0
         store.save()
         check(store.entries == [made] && !FileManager.default.fileExists(atPath: file.path), "recordings: with nothing kept, the words stay until the app is quit and no file is written")
-        check(RecordingsPane.kept(1, keeps: false) == "Here until Dotspeak is quit: nothing is kept" && RecordingsPane.kept(3, keeps: true) == "3 kept, on this Mac only", "recordings: and the page says so")
+        check(DropHead.kept(1, keeps: false) == ("", "Here until Dotspeak is quit: nothing is kept") && DropHead.kept(3, keeps: true) == ("3", "kept, on this Mac only"), "recordings: and the page says so")
         store.load()
         check(store.entries.isEmpty, "recordings: opened again, they are gone")
         Preferences.shared.historyLimit = 200
@@ -1153,20 +1243,20 @@ enum CoreSelfTest {
         Preferences.shared.language = language
         check(german == "de" && swedish.0 == nil && swedish.1 == "sv" && any == nil, "recordings: the language is the one chosen where the model knows it, and whichever is spoken otherwise")
 
-        var card = DropCard.face(work: nil, waiting: 0, problem: nil, writer: .nano, language: "en")
+        var card = DropHead.face(work: nil, waiting: 0, problem: nil, writer: .nano, language: "en")
         check(card.face.title == "Drop a recording or a video here" && card.face.detail == "Transcribe 2 Nano writes down what is said, on this Mac, in English." && card.face.button == "Choose a File…" && card.move == .choose && !card.face.warns,
               "recordings: the card says what to drop, and what writes it down")
-        card = DropCard.face(work: nil, waiting: 0, problem: nil, writer: .parakeet, language: nil)
+        card = DropHead.face(work: nil, waiting: 0, problem: nil, writer: .parakeet, language: nil)
         check(card.face.detail == "Parakeet writes down what is said, on this Mac.", "recordings: with no language chosen it names none")
-        card = DropCard.face(work: nil, waiting: 0, problem: nil, writer: nil, language: nil)
+        card = DropHead.face(work: nil, waiting: 0, problem: nil, writer: nil, language: nil)
         check(card.face.detail == "A model writes recordings down. Download one in Settings." && card.face.button == "Open Settings" && card.move == .settings && card.face.warns, "recordings: with no model on this Mac it says to download one, and leads to Settings")
-        card = DropCard.face(work: Recordings.Work(name: "call.m4a"), waiting: 0, problem: nil, writer: .nano, language: nil)
+        card = DropHead.face(work: Recordings.Work(name: "call.m4a"), waiting: 0, problem: nil, writer: .nano, language: nil)
         check(card.face.title == "call.m4a" && card.face.detail == "Reading the file" && card.face.button == "Stop" && card.move == .stop && card.face.working, "recordings: one being written is named while its file is read")
-        card = DropCard.face(work: Recordings.Work(name: "call.m4a", share: 0.416), waiting: 2, problem: "old", writer: .nano, language: nil)
+        card = DropHead.face(work: Recordings.Work(name: "call.m4a", share: 0.416), waiting: 2, problem: "old", writer: .nano, language: nil)
         check(card.face.detail == "Writing it down: 42 % · 2 more wait" && card.face.share == 0.416, "recordings: then it says how far it is, and how many wait")
-        card = DropCard.face(work: Recordings.Work(name: "call.m4a", share: 0.9, stopping: true), waiting: 0, problem: nil, writer: .nano, language: nil)
+        card = DropHead.face(work: Recordings.Work(name: "call.m4a", share: 0.9, stopping: true), waiting: 0, problem: nil, writer: .nano, language: nil)
         check(card.face.detail == "Stopping", "recordings: and that it is stopping")
-        card = DropCard.face(work: nil, waiting: 0, problem: "a.mp4 has no sound in it.", writer: .nano, language: nil)
+        card = DropHead.face(work: nil, waiting: 0, problem: "a.mp4 has no sound in it.", writer: .nano, language: nil)
         check(card.face.detail == "a.mp4 has no sound in it." && card.face.warns && card.move == .choose, "recordings: what went wrong stays on the card until something else is tried")
 
         store.take([URL(fileURLWithPath: "/nowhere/notes.txt")])
@@ -1197,12 +1287,12 @@ enum CoreSelfTest {
         check(window.window.frame.origin.x < -10000, "window: it stays off screen in a test run")
         check(!root.history.live.isEmpty && root.history.live.count <= Demo.said.count && root.history.live[0]?.text.stringValue == Demo.said[0].text, "history page: the dictations are listed, newest first")
         check(root.history.facts.stringValue == "9 kept, on this Mac only" && !root.history.clear.isHidden, "history page: it says how much is kept")
-        check(root.history.card.words.stringValue == "\(History.shared.words) words" && root.history.card.mic.stringValue == "Mac's Choice" && root.history.card.hint.stringValue == "and speak, in any app", "home: its card has the key, the microphone and the words dictated")
+        check(root.history.card.words.stringValue == "\(History.shared.words) words" && root.history.card.mic.title == "Mac's Choice" && root.history.card.hint == "and speak, in any app", "home: its strip has the microphone and the words dictated")
         let plan = root.history.plan
         check(plan.days.first?.title == "Today" && plan.days.count > 1 && plan.rows.first == HistoryPane.Plan.heading && plan.height == CGFloat(plan.days.count) * HistoryPane.Plan.heading + CGFloat(plan.rows.count) * HistoryRow.height, "history page: the dictations are listed a day at a time, each day under its heading")
         check(root.sidebar.rows.map(\.title) == ["Home", "Recordings", "Dictionary", "Snippets", "Settings"] && (root.sidebar.rows.last?.frame.minY ?? 0) > root.sidebar.bounds.height - 60, "side bar: home comes first, and Settings is at the foot")
         check(root.sidebar.rows.map(\.count.stringValue) == ["9", "", "5", "3", ""], "side bar: each place says how much is in it")
-        check(root.history.card.key.display.text == "HOLD FN" && root.sidebar.setup.isHidden, "home: it says which key to hold")
+        check(root.history.card.key == "HOLD FN" && root.board.word == "HOLD FN" && root.board.waves && root.sidebar.setup.isHidden, "home: the display says which key to hold")
         check(root.history.menu(for: History.shared.entries[0]).items.map(\.title) == ["Copy", "Copy What Was Heard", "Fix…", "", "Delete"], "history page: a dictation can be copied, as typed or as heard, put right, and deleted")
         root.history.live[0]?.copy.action?()
         check(Typist.board.string(forType: .string) == Demo.said[0].text, "history page: its button copies it")
@@ -1214,29 +1304,31 @@ enum CoreSelfTest {
         check(History.shared.entries.isEmpty && root.history.live.isEmpty && root.history.clear.isHidden, "history page: clearing leaves nothing")
 
         Demo.fillRecordings()
-        DropCard.pretendedWriter = .nano
+        DropHead.pretendedWriter = .nano
         window.show(.recordings)
         root.layoutSubtreeIfNeeded()
         let page = root.recordings
         check(page.rows.count == 3 && page.rows[0].recording?.name == "Planning call.m4a" && page.rows[0].text.stringValue.hasPrefix("Thanks for joining.") && !page.rows[0].text.stringValue.contains("\n"), "recordings page: they are listed, newest first, each by how it begins")
         check(page.facts.stringValue == "3 kept, on this Mac only" && !page.clear.isHidden && page.none.isHidden && root.sidebar.rows[1].count.stringValue == "3", "recordings page: it says how many are kept, and so does the side bar")
-        check(page.card.title.stringValue == "Drop a recording or a video here" && page.card.button.title == "Choose a File…" && page.card.frame.height == DropCard.height, "recordings page: its card is where one is dropped or chosen")
-        check(page.rows[0].facts.stringValue.hasSuffix("Planning call.m4a · 3,412 words · 24 min 5 s"), "recordings page: a row says the file, the words and how long it runs")
+        check(page.card.face.title == "Drop a recording or a video here" && page.card.choose.title == "Choose a File…" && !page.card.choose.isHidden && root.board.word == "DROP A FILE" && page.working.isHidden, "recordings page: the display says what to do, and its button chooses one")
+        check(page.rows[0].meta.stringValue == "Planning call.m4a · 24 min 5 s" && (page.rows[0].toolTip ?? "").hasSuffix("Planning call.m4a · 3,412 words · 24 min 5 s"), "recordings page: a row says the file and how long it runs, and the rest when pointed at")
         check(page.menu(for: Recordings.shared.entries[0]).items.map(\.title) == ["Open", "Copy", "", "Save As", "", "Delete"] && page.menu(for: Recordings.shared.entries[0]).items[3].submenu?.items.count == 13, "recordings page: one can be opened, copied, saved in every way, and deleted")
         page.rows[1].copy.action?()
         check(Typist.board.string(forType: .string) == Demo.recorded[1].text, "recordings page: its button copies all of it")
         Recordings.shared.pretend(Recordings.Work(name: "Standup.m4a", share: 0.42))
-        check(page.card.title.stringValue == "Standup.m4a" && page.card.detail.stringValue == "Writing it down: 42 %" && page.card.button.title == "Stop", "recordings page: the card follows the one being written")
+        check(!page.working.isHidden && page.working.name.stringValue == "Standup.m4a" && page.working.detail.stringValue == "Writing it down: 42 %" && !page.card.other.isHidden && page.card.other.title == "Stop" && page.card.choose.isHidden, "recordings page: the one being written heads the list, and the button stops it")
         Recordings.shared.pretend(nil)
-        check(page.card.title.stringValue == "Drop a recording or a video here", "recordings page: and goes back when it is done")
+        check(page.card.face.title == "Drop a recording or a video here" && page.working.isHidden && !page.card.choose.isHidden, "recordings page: and goes back when it is done")
 
         let reader = RecordingWindow.shared
         page.rows[0].onOpen(Recordings.shared.entries[0])
         check(reader.isOpen && reader.title.stringValue == "Planning call.m4a" && reader.words.string == Demo.recorded[0].text && reader.save.title == "Save As…", "recording: a click opens its words in a window of their own")
+        check(RecordingWindow.starts(of: Recordings.shared.entries[0]) == [0, 6, 12, 18] && reader.words.stamps == ["0:00", "0:06", "0:12", "0:18"] && RecordingWindow.starts(of: Recording(date: Demo.clock, name: "a", text: "One.\n\nTwo.", seconds: 3, words: 2, model: "m")).isEmpty,
+              "recording: each paragraph has the time it begins at beside it, where the times are known")
         let ways = reader.saveItems(for: Recordings.shared.entries[0])
         check(ways.count == 13 && ways[1].isEnabled && ways[5].isEnabled && !ways[6].isEnabled, "recording: its Save As offers text and subtitles, and a word at a time only where the words were timed")
         check(reader.saveItems(for: Recordings.shared.entries[2]).count == 11, "recording: as they were in the film")
-        check(reader.facts.stringValue.hasSuffix("3,412 words · 24 min 5 s · Written down by Transcribe 2 Nano") && !reader.words.isEditable && reader.words.isSelectable, "recording: with what wrote them, to read and select and not to change")
+        check(reader.board.word == "3412 WORDS" && reader.board.side == "24:05" && reader.facts.stringValue.hasSuffix("Written down by Transcribe 2 Nano") && !reader.words.isEditable && reader.words.isSelectable, "recording: its display says how much and how long, with what wrote them, to read and select and not to change")
         reader.copy.action?()
         check(Typist.board.string(forType: .string) == Demo.recorded[0].text, "recording: and its button copies them")
         reader.close()
@@ -1259,12 +1351,12 @@ enum CoreSelfTest {
         check(Recordings.shared.entries.count == 2 && page.rows.count == 2 && page.rows[1] === lasts, "recordings page: one can be deleted, and the others keep their rows")
         page.confirmClear()
         check(Recordings.shared.entries.isEmpty && page.rows.isEmpty && page.clear.isHidden && !page.none.isHidden && page.facts.stringValue == "The words are kept here, and the file is left as it is.", "recordings page: clearing leaves nothing but the way to begin")
-        DropCard.pretendedWriter = nil
+        DropHead.pretendedWriter = nil
 
         window.show(.dictionary)
         root.layoutSubtreeIfNeeded()
         let dictionary = root.dictionary
-        check(dictionary.rows.count == 5 && dictionary.rows[0].detail.stringValue == "Also heard as dot speak, dots peak", "dictionary: the words are listed with how they were heard")
+        check(dictionary.rows.count == 5 && dictionary.rows[0].detail.stringValue == "dot speak, dots peak", "dictionary: the words are listed with how they were heard")
         check(!dictionary.save(), "dictionary: an empty word is not kept")
         let kept = dictionary.rows[0]
         dictionary.first.text = " Xcode "
@@ -1301,15 +1393,15 @@ enum CoreSelfTest {
         check(settings.hold.title == "fn 🌐" && settings.field.words == "⌃⌥Space" && settings.language.title == "Mac's Language" && settings.microphone.title == "Mac's Choice", "settings: the choices are shown as they stand")
         check(settings.micAccess.words == "Allowed" && settings.keyAccess.words == "Allowed" && settings.globe.words == "Free" && settings.globe.superview?.isHidden == false, "settings: so are the permissions")
         settings.choose(.rightOption)
-        check(Preferences.shared.holdKey == .rightOption && root.history.card.key.display.text == "HOLD RIGHT OPT" && settings.globe.superview?.isHidden == true, "settings: another key can be held, and the 🌐 key then matters no more")
+        check(Preferences.shared.holdKey == .rightOption && root.history.card.key == "HOLD RIGHT OPT" && settings.globe.superview?.isHidden == true, "settings: another key can be held, and the 🌐 key then matters no more")
         settings.choose(HoldKey.none)
-        check(root.history.card.key.display.text == "CTRL OPT SPACE" && !Setup.missing, "settings: with no key to hold, the shortcut is what the side bar shows")
+        check(root.history.card.key == "CTRL OPT SPACE" && !Setup.missing, "settings: with no key to hold, the shortcut is what the side bar shows")
         settings.field.begin()
         check(settings.field.recording && Hotkeys.paused && settings.field.press(keyCode: 0, modifiers: []) && settings.field.recording, "settings: a letter by itself is not taken for a shortcut")
         check(settings.field.press(keyCode: 2, modifiers: [.command, .shift]) && !settings.field.recording && !Hotkeys.paused, "settings: Command, Shift and D is")
         check(Preferences.shared.shortcut == Shortcut(keyCode: 2, modifiers: [.command, .shift]) && Hotkeys.pretended == Preferences.shared.shortcut, "settings: and is kept")
         settings.field.take(nil)
-        check(Preferences.shared.shortcut == nil && Hotkeys.standing == Hotkeys.Standing.none && root.history.card.key.display.text == "NO KEY SET", "settings: the shortcut can be taken away")
+        check(Preferences.shared.shortcut == nil && Hotkeys.standing == Hotkeys.Standing.none && root.history.card.key == "NO KEY SET", "settings: the shortcut can be taken away")
         Hotkeys.set(Shortcut.standard)
         settings.choose(.fn)
         settings.cleans.press()
@@ -1379,7 +1471,7 @@ enum CoreSelfTest {
         check(welcome.microphone.control.words == "Allow" && welcome.accessibility.control.words == "Allow" && Setup.missing, "welcome: what is not allowed yet has a button")
         root.sidebar.refresh()
         root.history.card.refresh()
-        check(!root.sidebar.setup.isHidden && root.history.card.key.display.text == "CTRL OPT SPACE" && root.history.card.hint.stringValue == "Hold it and speak, in any app", "home: until the key can be seen, it shows the shortcut, and the side bar a way back to the set-up")
+        check(!root.sidebar.setup.isHidden && root.history.card.key == "CTRL OPT SPACE" && root.history.card.hint == "Hold it and speak, in any app", "home: until the key can be seen, it shows the shortcut, and the side bar a way back to the set-up")
         welcome.accessibility.control.press()
         check(Trust.requests == asked.1 + 1 && welcome.accessibility.control.words == "Open System Settings", "welcome: the button asks macOS once, then leads to System Settings")
         welcome.microphone.control.press()
@@ -1426,7 +1518,7 @@ enum CoreSelfTest {
         let tidy = welcome.tidyRow
         check(tidy.tidies && tidy.name.stringValue == "Spokenly Cleanup 1" && tidy.about.stringValue == "Tidies the text: takes out repeats and corrections." && tidy.badge.stringValue == "OPTIONAL" && !tidy.badge.isHidden,
               "welcome: the model that tidies has a line of its own, says what it is for, and that it can be left")
-        check(tidy.words == "Download, \(Extra.cleanup.size)" && tidy.get.isHidden && !tidy.getQuietly.isHidden, "welcome: it has its size and a quiet button, the lit one being Nano's")
+        check(tidy.words == "Download, \(Extra.cleanup.size)" && !tidy.get.isHidden && tidy.bar.isHidden, "welcome: it has its size and a button")
         tidy.show(.here(inUse: true))
         check(tidy.words == "In use" && tidy.use.isHidden, "welcome: once here it is in use")
         welcome.refreshModels()

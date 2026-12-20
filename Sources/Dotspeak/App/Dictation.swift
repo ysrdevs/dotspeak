@@ -46,6 +46,8 @@ final class Dictation {
     private(set) var began = Date()
     /// How loud the voice is, as it comes in. The panel draws it.
     var onLevel: (Float) -> Void = { _ in }
+    /// The same in finer pieces, for a meter that moves with the voice: levels in order, and how long each lasts.
+    var onVoice: ([Float], Double) -> Void = { _, _ in }
 
     private var logic = KeyLogic()
     private let listener = Listener()
@@ -93,6 +95,12 @@ final class Dictation {
             MainActor.assumeIsolated {
                 guard let self, self.isListening else { return }
                 self.onLevel(level)
+            }
+        }
+        listener.onVoice = { [weak self] levels, each in
+            MainActor.assumeIsolated {
+                guard let self, self.isListening else { return }
+                self.onVoice(levels, each)
             }
         }
         listener.onNote = { [weak self] words in

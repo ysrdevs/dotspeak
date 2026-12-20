@@ -123,9 +123,9 @@ final class UpdateWindow: NSWindow {
 /// What the update window shows: what is new in the version that is out, and the one button that installs it.
 final class UpdateView: NSView {
     static let width: CGFloat = 440
-    static let headerHeight: CGFloat = 40
+    static let headerHeight: CGFloat = Board.tall(pitch: 4, rows: 11)
     /// The left and right edges everything in the card keeps to.
-    static let margin: CGFloat = 16
+    static let margin: CGFloat = 22
     static let notesLimit: CGFloat = 268
 
     var close: () -> Void = {}
@@ -134,9 +134,11 @@ final class UpdateView: NSView {
     private let card = CAGradientLayer()
     private let edge = CAGradientLayer()
     private let edgeMask = CAShapeLayer()
-    private let display = DotDisplayLayer()
+    /// The window's display: how things stand, and which version is out.
+    let board = Board(pitch: 4, rows: 11)
     private let closeButton = RoundButton(symbol: "xmark", help: "Close")
-    private let emblem = UpdateEmblem()
+    private let above = Make.rule()
+    private let below = Make.rule()
     private let title = NSTextField(labelWithString: "")
     private let caption = NSTextField(labelWithString: "")
     private let message = NSTextField(wrappingLabelWithString: "")
@@ -159,7 +161,7 @@ final class UpdateView: NSView {
         // The notes are laid out by a layout manager of the app's own, for the rounded backs of code.
         let storage = NSTextStorage()
         let layout = UpdateNotesLayout()
-        let container = NSTextContainer(size: CGSize(width: Self.width - Self.margin * 2 - 32, height: .greatestFiniteMagnitude))
+        let container = NSTextContainer(size: CGSize(width: Self.width - Self.margin * 2 - 12, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         layout.addTextContainer(container)
         storage.addLayoutManager(layout)
@@ -169,7 +171,7 @@ final class UpdateView: NSView {
         layer?.cornerRadius = Look.cardRadius
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        card.colors = [Look.cardTop.cg(), Look.card.cg()]
+        card.colors = [Look.card.cg(), Look.card.cg()]
         layer?.addSublayer(card)
         // The same hairline as the main window: brighter at the top, as light falls on an edge.
         edge.colors = [RGB.white.cg(0.16), RGB.white.cg(0.05)]
@@ -178,35 +180,33 @@ final class UpdateView: NSView {
         edgeMask.lineWidth = 1
         edge.mask = edgeMask
         layer?.addSublayer(edge)
-        // Room for nine letters and a little unlit either side of them.
-        display.columns = 61
-        layer?.addSublayer(display)
+        layer?.addSublayer(above)
+        layer?.addSublayer(below)
         for layer in [card, edge] { layer.actions = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull()] }
 
+        board.inset = 11
+        addSubview(board)
         closeButton.action = { [weak self] in self?.close() }
         addSubview(closeButton)
-        addSubview(emblem)
 
         title.font = Look.font(17, .semibold)
         title.textColor = Look.text.ns()
         title.lineBreakMode = .byTruncatingTail
-        caption.font = Look.font(12.5)
+        caption.font = Look.font(12)
         caption.textColor = Look.secondary.ns()
         caption.lineBreakMode = .byTruncatingTail
         message.font = Look.font(12.5)
         message.isSelectable = false
         for field in [title, caption, message] { addSubview(field) }
 
+        // The notes are on the window's own ground, between two hairlines.
         tray.wantsLayer = true
-        tray.layer?.backgroundColor = Look.tray.cg()
-        tray.layer?.cornerRadius = Look.trayRadius
-        tray.layer?.cornerCurve = .continuous
         tray.layer?.masksToBounds = true
         notes.isEditable = false
         notes.isSelectable = true
         notes.drawsBackground = false
         notes.isRichText = true
-        notes.textContainerInset = NSSize(width: 16, height: 14)
+        notes.textContainerInset = NSSize(width: 0, height: 14)
         notes.isVerticallyResizable = false
         notes.isHorizontallyResizable = false
         notes.isAutomaticLinkDetectionEnabled = false
@@ -296,19 +296,11 @@ final class UpdateView: NSView {
 
     func render() {
         let accent = Look.accent
-        if case .failed = model.phase { display.lit = Look.red } else { display.lit = accent }
-        display.set(words)
+        if case .failed = model.phase { board.warns = true } else { board.warns = false }
+        board.set(words, side: model.waiting ? (model.release?.version ?? "") : "")
         title.stringValue = titleWords
         caption.stringValue = captionWords
         caption.toolTip = captionWords
-
-        switch model.phase {
-        case .idle, .checking: emblem.show(.arrow, busy: true)
-        case .current: emblem.show(.tick, busy: false)
-        case .available, .byHand: emblem.show(.arrow, busy: false)
-        case .downloading, .verifying, .restarting: emblem.show(.arrow, busy: true)
-        case .failed: emblem.show(.cross, busy: false)
-        }
 
         switch model.phase {
         case .available, .downloading, .verifying, .restarting, .failed: showsNotes = model.waiting && !(model.release?.notes.isEmpty ?? true)
@@ -417,37 +409,41 @@ final class UpdateView: NSView {
 
     /// How tall the card has to be for what it shows now.
     var fittingHeight: CGFloat {
-        var height = Self.headerHeight + 4 + UpdateEmblem.side + 18
+        var height = Self.headerHeight + Self.lead + Self.titles + 18
         if showsNotes { height += trayHeight + 14 }
         if !message.isHidden { height += messageHeight(width: Self.width - Self.margin * 2) + 14 }
         return height + UpdateButton.height + 14
     }
 
+    /// The room above the title, and how tall the title and the line under it are.
+    private static let lead: CGFloat = 18
+    private static let titles: CGFloat = 43
+
     override func layout() {
         super.layout()
-        let scale = dotScale
         let margin = Self.margin
         withoutAnimation {
             card.frame = bounds
             edge.frame = bounds
             edgeMask.frame = bounds
             edgeMask.path = CGPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: Look.cardRadius - 0.5, cornerHeight: Look.cardRadius - 0.5, transform: nil)
-            display.contentsScale = scale
-            let size = display.size
-            display.frame = CGRect(x: ((bounds.width - size.width) / 2).rounded(), y: ((Self.headerHeight - size.height) / 2).rounded(), width: size.width, height: size.height)
-            display.redraw()
+            above.isHidden = !showsNotes
+            below.isHidden = !showsNotes
         }
-        closeButton.frame = CGRect(x: 12, y: (Self.headerHeight - 20) / 2, width: 20, height: 20)
+        board.frame = CGRect(x: 0, y: 0, width: bounds.width, height: Self.headerHeight)
+        closeButton.frame = CGRect(x: 12, y: ((Self.headerHeight - 20) / 2).rounded(), width: 20, height: 20)
 
-        var y = Self.headerHeight + 4
-        emblem.frame = CGRect(x: margin, y: y, width: UpdateEmblem.side, height: UpdateEmblem.side)
-        let textLeft = emblem.frame.maxX + 14
-        title.frame = CGRect(x: textLeft - 2, y: y + 7, width: bounds.width - textLeft - margin + 2, height: 22)
-        caption.frame = CGRect(x: textLeft - 2, y: y + 31, width: bounds.width - textLeft - margin + 2, height: 17)
-        y = emblem.frame.maxY + 18
+        var y = Self.headerHeight + Self.lead
+        title.frame = CGRect(x: margin - 2, y: y, width: bounds.width - margin * 2 + 4, height: 22)
+        caption.frame = CGRect(x: margin - 2, y: y + 26, width: bounds.width - margin * 2 + 4, height: 17)
+        y += Self.titles + 18
 
         if showsNotes {
             tray.frame = CGRect(x: margin, y: y, width: bounds.width - margin * 2, height: trayHeight)
+            withoutAnimation {
+                above.frame = CGRect(x: margin, y: y - 1, width: bounds.width - margin * 2, height: 1)
+                below.frame = CGRect(x: margin, y: y + trayHeight, width: bounds.width - margin * 2, height: 1)
+            }
             scroll.frame = tray.bounds
             notes.frame = CGRect(x: 0, y: 0, width: tray.bounds.width, height: max(notesHeight, trayHeight))
             overlay.frame = tray.bounds
@@ -493,115 +489,6 @@ final class UpdateView: NSView {
         scroll.contentView.scroll(to: CGPoint(x: 0, y: min(down, most)))
         scroll.reflectScrolledClipView(scroll.contentView)
         updateOverlay()
-    }
-}
-
-/// The picture beside the title: an arrow into a tray, a tick, or a cross, in dots.
-final class UpdateEmblem: NSView {
-    enum Picture { case arrow, tick, cross }
-
-    static let side: CGFloat = 56
-    private static let pitch: CGFloat = 4
-
-    private let dim = CALayer()
-    private let glyph = CALayer()
-    private var picture = Picture.arrow
-    private var busy = false
-    private var drawnKey = ""
-
-    private static let tick = [
-        "........##",
-        ".......###",
-        "......###.",
-        "##...###..",
-        "###.###...",
-        ".#####....",
-        "..###.....",
-        "...#......",
-    ]
-
-    private static let cross = [
-        "##......##",
-        "###....###",
-        ".###..###.",
-        "..######..",
-        "...####...",
-        "...####...",
-        "..######..",
-        ".###..###.",
-        "###....###",
-        "##......##",
-    ]
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.backgroundColor = Look.tray.cg()
-        layer?.cornerRadius = Look.trayRadius
-        layer?.cornerCurve = .continuous
-        layer?.masksToBounds = true
-        layer?.addSublayer(dim)
-        layer?.addSublayer(glyph)
-        for layer in [dim, glyph] { layer.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()] }
-        setAccessibilityElement(false)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
-
-    override var isFlipped: Bool { true }
-    override var mouseDownCanMoveWindow: Bool { true }
-
-    func show(_ picture: Picture, busy: Bool) {
-        self.picture = picture
-        self.busy = busy
-        redraw()
-    }
-
-    override func layout() {
-        super.layout()
-        redraw()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        redraw()
-    }
-
-    private func redraw() {
-        let scale = dotScale
-        let ink = picture == .cross ? Look.red : Look.accent
-        let key = "\(picture)|\(scale)|\(ink)|\(bounds.size)"
-        if key != drawnKey, bounds.width > 0 {
-            drawnKey = key
-            let rows: [String]
-            switch picture {
-            case .arrow: rows = Dots.dropGlyph
-            case .tick: rows = Self.tick
-            case .cross: rows = Self.cross
-            }
-            withoutAnimation {
-                for layer in [dim, glyph] {
-                    layer.frame = bounds
-                    layer.contentsScale = scale
-                }
-                dim.contents = Dots.field(size: bounds.size, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.06))
-                glyph.contents = Dots.glyph(rows, size: bounds.size, pitch: Self.pitch, scale: scale, color: ink.cg())
-            }
-        }
-        // While something is under way the picture breathes: one animation the render server runs by itself.
-        let breathing = glyph.animation(forKey: "breathe") != nil
-        if busy, !breathing, !Look.still {
-            let breathe = CABasicAnimation(keyPath: "opacity")
-            breathe.fromValue = 1
-            breathe.toValue = 0.35
-            breathe.duration = 0.9
-            breathe.autoreverses = true
-            breathe.repeatCount = .infinity
-            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            glyph.add(breathe, forKey: "breathe")
-        } else if !busy, breathing {
-            glyph.removeAnimation(forKey: "breathe")
-        }
     }
 }
 
@@ -717,8 +604,8 @@ final class UpdateNotesOverlay: NSView {
         super.init(frame: frame)
         wantsLayer = true
         // The layer counts downwards as the view does, so a gradient's first colour is its upper one.
-        top.colors = [Look.tray.cg(0.96), Look.tray.cg(0)]
-        bottom.colors = [Look.tray.cg(0), Look.tray.cg(0.96)]
+        top.colors = [Look.card.cg(0.96), Look.card.cg(0)]
+        bottom.colors = [Look.card.cg(0), Look.card.cg(0.96)]
         mark.backgroundColor = RGB.white.cg(0.2)
         mark.cornerRadius = 1.75
         for layer in [top, bottom, mark] {
@@ -744,7 +631,7 @@ final class UpdateNotesOverlay: NSView {
                 let track = bounds.height - 16
                 let length = max((track * visible / total).rounded(), 24)
                 let along = min(max(offset / overflow, 0), 1)
-                mark.frame = CGRect(x: bounds.width - 7.5, y: 8 + ((track - length) * along).rounded(), width: 3.5, height: length)
+                mark.frame = CGRect(x: bounds.width - 3.5, y: 8 + ((track - length) * along).rounded(), width: 3.5, height: length)
             }
         }
         CATransaction.begin()
@@ -756,11 +643,11 @@ final class UpdateNotesOverlay: NSView {
     }
 }
 
-/// A button of the update window: a word or two on a rounded back, lit in the accent when it is the one to press.
+/// A button of the update window: a word or two in an outline, filled with the accent when it is the one to press.
 final class UpdateButton: NSView {
     enum Kind { case plain, primary }
 
-    static let height: CGFloat = 30
+    static let height: CGFloat = 28
 
     let kind: Kind
     private(set) var accent = Look.accent
@@ -776,10 +663,11 @@ final class UpdateButton: NSView {
         self.action = action
         super.init(frame: CGRect(x: 0, y: 0, width: 80, height: Self.height))
         wantsLayer = true
-        layer?.cornerRadius = 9
+        layer?.cornerRadius = 7
         layer?.cornerCurve = .continuous
+        layer?.borderWidth = kind == .primary ? 0 : 1
         label.stringValue = title
-        label.font = Look.font(13, kind == .primary ? .semibold : .medium)
+        label.font = Look.font(12.5, kind == .primary ? .semibold : .medium)
         label.alignment = .center
         label.lineBreakMode = .byTruncatingTail
         addSubview(label)
@@ -838,19 +726,20 @@ final class UpdateButton: NSView {
 
     private func redraw() {
         accent = Look.accent
-        let back: RGB
+        let back: CGColor
         let ink: RGB
         switch kind {
         case .primary:
-            back = pressed ? accent.mixed(with: .black, 0.14) : hovering ? accent.mixed(with: .white, 0.16) : accent
-            ink = RGB(0x141517)
+            back = (pressed ? accent.mixed(with: .black, 0.14) : hovering ? accent.mixed(with: .white, 0.16) : accent).cg()
+            ink = Look.ink
         case .plain:
-            back = pressed ? Look.buttonHover.mixed(with: .white, 0.08) : hovering ? Look.buttonHover : Look.button
+            back = pressed ? Look.buttonHover.cg() : hovering ? Look.button.cg() : Look.button.cg(0)
             ink = hovering ? Look.text : Look.label
         }
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.12)
-        layer?.backgroundColor = back.cg()
+        layer?.backgroundColor = back
+        layer?.borderColor = (hovering ? Look.tertiary.cg(0.6) : Look.off.cg())
         layer?.opacity = isEnabled ? 1 : 0.45
         CATransaction.commit()
         label.textColor = ink.ns()

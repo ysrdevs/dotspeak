@@ -89,7 +89,7 @@ enum Demo {
         if scene != "empty", !scene.hasPrefix("welcome") { fill() }
         if scene.hasPrefix("recording") {
             // A made-up Mac has no model: the picture says the one most people have writes them down.
-            DropCard.pretendedWriter = .nano
+            DropHead.pretendedWriter = .nano
             if scene != "recordings-empty" { fillRecordings() }
             if scene == "recordings-writing" {
                 Recordings.shared.pretend(Recordings.Work(name: "Standup.m4a", share: 0.42), waiting: [URL(fileURLWithPath: "/Recordings/Review.m4a")])

@@ -110,8 +110,6 @@ enum Dots {
         }
     }
 
-    /// A voice as bars of dots: what the app is, in dots.
-    static let wave = bars([3, 7, 5, 13, 9, 5, 3], rows: 13)
 }
 
 /// A small dot display on a layer: a row of dots with words lit in it.
@@ -134,6 +132,9 @@ final class DotDisplayLayer: CALayer {
 
     override init(layer: Any) { super.init(layer: layer) }
     required init?(coder: NSCoder) { fatalError() }
+
+    /// The dots are drawn for the screen they are on.
+    override var contentsScale: CGFloat { didSet { if contentsScale != oldValue { redraw() } } }
 
     var size: CGSize { CGSize(width: CGFloat(columns) * pitch, height: CGFloat(DotFont.height) * pitch) }
 

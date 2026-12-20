@@ -31,13 +31,15 @@ enum Make {
     }
 }
 
-/// A quiet button that shows what is chosen and opens a menu of the other choices.
+/// What is chosen, in plain words, with a small arrow that says there are other choices: a click opens them.
 final class MenuButton: NSView {
     var action: ((MenuButton) -> Void)?
-    var title: String { didSet { if title != oldValue { redraw() } } }
+    var title: String { didSet { if title != oldValue { redraw(); superview?.needsLayout = true } } }
     var isEnabled = true { didSet { redraw() } }
-    /// Whether the two small arrows that say "there is a menu here" are shown.
+    /// Whether the small arrow that says "there is a menu here" is shown.
     var arrows = true { didSet { redraw() } }
+    /// Smaller and dimmer, for a choice that is beside the point of its page.
+    var quiet = false { didSet { restyle() } }
     private let label = CATextLayer()
     private let glyph = CALayer.plain()
     private var hovering = false { didSet { redraw() } }
@@ -50,16 +52,14 @@ final class MenuButton: NSView {
         self.action = action
         super.init(frame: CGRect(x: 0, y: 0, width: 80, height: Self.height))
         wantsLayer = true
-        layer?.cornerRadius = 7
-        label.fontSize = 12
-        label.font = Look.font(12, .medium)
         label.truncationMode = .end
+        label.alignmentMode = .right
         label.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         glyph.contentsGravity = .center
         layer?.addSublayer(label)
         layer?.addSublayer(glyph)
         setAccessibilityRole(.popUpButton)
-        redraw()
+        restyle()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -68,17 +68,26 @@ final class MenuButton: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
 
+    private var font: NSFont { Look.font(quiet ? 12 : 13) }
+
+    private func restyle() {
+        label.font = font
+        label.fontSize = font.pointSize
+        needsLayout = true
+        redraw()
+    }
+
     /// The width the words need.
     var fitting: CGFloat {
-        ceil((title as NSString).size(withAttributes: [.font: Look.font(12, .medium)]).width) + (arrows ? 34 : 20)
+        ceil((title as NSString).size(withAttributes: [.font: font]).width) + (arrows ? 18 : 2)
     }
 
     override func layout() {
         super.layout()
         withoutAnimation {
             label.contentsScale = dotScale
-            label.frame = CGRect(x: 10, y: (bounds.height - 15) / 2 - 0.5, width: bounds.width - (arrows ? 28 : 20), height: 15)
-            glyph.frame = CGRect(x: bounds.width - 20, y: 0, width: 14, height: bounds.height)
+            label.frame = CGRect(x: 0, y: (bounds.height - 17) / 2 - 0.5, width: bounds.width - (arrows ? 16 : 0), height: 17)
+            glyph.frame = CGRect(x: bounds.width - 11, y: 1, width: 11, height: bounds.height)
         }
         redraw()
     }
@@ -108,14 +117,14 @@ final class MenuButton: NSView {
 
     private func redraw() {
         setAccessibilityLabel(title)
+        let bright = hovering && isEnabled
         withoutAnimation {
             label.string = title
-            label.foregroundColor = (isEnabled ? Look.label : Look.tertiary).cg()
+            label.foregroundColor = (!isEnabled ? Look.tertiary : (quiet && !bright ? Look.secondary : Look.text)).cg()
             glyph.isHidden = !arrows
             glyph.contentsScale = dotScale
-            glyph.contents = NSImage.symbol("chevron.up.chevron.down", pointSize: 8, weight: .bold, color: Look.secondary.ns(), scale: dotScale)
+            glyph.contents = NSImage.symbol("chevron.down", pointSize: 8, weight: .bold, color: (bright ? Look.text : Look.tertiary).ns(), scale: dotScale)
         }
-        layer?.glide("backgroundColor", to: (hovering && isEnabled ? Look.buttonHover : Look.button).cg())
     }
 }
 
@@ -200,7 +209,8 @@ final class DotDisplayView: NSView {
     }
 }
 
-/// A switch: a short track with a knob, lit in the accent when on.
+/// A switch, as two lamps: the left one is lit when it is off, and the right one, in the lit colour, when it
+/// is on. The light crosses from one to the other.
 final class DotSwitch: NSView {
     var onChange: ((Bool) -> Void)?
     /// A switch moves when it is pressed, and is simply the other way round when the app sets it.
@@ -208,21 +218,29 @@ final class DotSwitch: NSView {
     private var byHand = false
     var isEnabled = true { didSet { redraw(animated: false) } }
     private let track = CALayer.plain()
-    private let knob = CALayer.plain()
-    /// The knob grows a little towards the other side while the pointer holds it.
+    private let lamps = [CALayer.plain(), CALayer.plain()]
+    private let light = CALayer.plain()
+    /// The light leans towards the other side while the pointer holds it.
     private var held = false { didSet { if held != oldValue { redraw(animated: true) } } }
 
-    static let size = CGSize(width: 34, height: 20)
+    static let size = CGSize(width: 36, height: 18)
 
     init(_ on: Bool = false, help: String = "", onChange: ((Bool) -> Void)? = nil) {
         isOn = on
         self.onChange = onChange
         super.init(frame: CGRect(origin: .zero, size: Self.size))
         wantsLayer = true
-        layer?.addSublayer(track)
-        layer?.addSublayer(knob)
         track.cornerRadius = Self.size.height / 2
-        knob.cornerRadius = 8
+        track.borderWidth = 1
+        track.frame = CGRect(origin: .zero, size: Self.size)
+        layer?.addSublayer(track)
+        for (index, lamp) in lamps.enumerated() {
+            lamp.cornerRadius = 4
+            lamp.frame = CGRect(x: index == 0 ? 5 : 23, y: 5, width: 8, height: 8)
+            layer?.addSublayer(lamp)
+        }
+        light.cornerRadius = 4
+        layer?.addSublayer(light)
         setAccessibilityRole(.checkBox)
         setAccessibilityLabel(help)
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
@@ -262,35 +280,34 @@ final class DotSwitch: NSView {
 
     private func redraw(animated: Bool) {
         setAccessibilityValue(isOn ? "on" : "off")
-        let wide: CGFloat = held ? 21 : 16
-        let place = CGRect(x: isOn ? Self.size.width - 2 - wide : 2, y: 2, width: wide, height: 16)
-        let fill = (isOn ? Look.accent : Look.buttonHover).cg(isEnabled ? 1 : 0.4)
-        let ink = (isOn ? RGB(0x101113) : Look.secondary).cg()
-        withoutAnimation { track.frame = CGRect(origin: .zero, size: Self.size) }
+        let wide: CGFloat = held ? 13 : 8
+        let place = CGRect(x: isOn ? 31 - wide : 5, y: 5, width: wide, height: 8)
+        let fill = (isOn ? Look.accent : Look.secondary).cg()
+        withoutAnimation {
+            track.backgroundColor = RGB(0x141416).cg()
+            track.borderColor = Look.off.cg()
+            lamps.forEach { $0.backgroundColor = Look.off.cg() }
+            layer?.opacity = isEnabled ? 1 : 0.4
+        }
         guard animated, Motion.on else {
             withoutAnimation {
-                for key in ["glide.backgroundColor", "settle.position", "settle.bounds"] {
-                    track.removeAnimation(forKey: key)
-                    knob.removeAnimation(forKey: key)
-                }
-                track.backgroundColor = fill
-                knob.frame = place
-                knob.backgroundColor = ink
+                for key in ["glide.backgroundColor", "settle.position", "settle.bounds"] { light.removeAnimation(forKey: key) }
+                light.frame = place
+                light.backgroundColor = fill
             }
             return
         }
-        track.glide("backgroundColor", to: fill, over: 0.2)
-        knob.glide("backgroundColor", to: ink, over: 0.2)
-        // The knob crosses like something with a little weight: quick, and just past its place before it settles.
-        knob.settle("position", to: NSValue(point: CGPoint(x: place.midX, y: place.midY)), stiffness: 620, damping: 34)
-        knob.settle("bounds", to: NSValue(rect: CGRect(origin: .zero, size: place.size)), stiffness: 620, damping: 40)
+        light.glide("backgroundColor", to: fill, over: 0.2)
+        // The light crosses like something with a little weight: quick, and just past its place before it settles.
+        light.settle("position", to: NSValue(point: CGPoint(x: place.midX, y: place.midY)), stiffness: 620, damping: 34)
+        light.settle("bounds", to: NSValue(rect: CGRect(origin: .zero, size: place.size)), stiffness: 620, damping: 40)
     }
 }
 
-/// A quiet button with a word on it, and a symbol before the word when given.
+/// A button with a word on it, drawn as an outline: for everything that is not what its page is for.
 final class QuietButton: NSView {
     var action: (() -> Void)?
-    var title: String { didSet { if title != oldValue { redraw(); invalidateIntrinsicContentSize() } } }
+    var title: String { didSet { if title != oldValue { redraw(); invalidateIntrinsicContentSize(); superview?.needsLayout = true } } }
     var symbol: String? { didSet { redraw() } }
     var isEnabled = true { didSet { redraw() } }
     private let label = CATextLayer()
@@ -304,7 +321,8 @@ final class QuietButton: NSView {
     }
     private var tracking: NSTrackingArea?
 
-    static let height: CGFloat = 26
+    static let height: CGFloat = 28
+    private static let font = Look.font(12.5, .medium)
 
     init(_ title: String, symbol: String? = nil, help: String? = nil, action: (() -> Void)? = nil) {
         self.title = title
@@ -312,9 +330,11 @@ final class QuietButton: NSView {
         self.action = action
         super.init(frame: CGRect(x: 0, y: 0, width: 80, height: Self.height))
         wantsLayer = true
-        layer?.cornerRadius = 8
-        label.fontSize = 12
-        label.font = Look.font(12, .medium)
+        layer?.cornerRadius = 7
+        layer?.borderWidth = 1
+        label.fontSize = 12.5
+        label.font = Self.font
+        label.alignmentMode = .center
         label.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         glyph.contentsGravity = .center
         layer?.addSublayer(label)
@@ -332,16 +352,16 @@ final class QuietButton: NSView {
 
     /// The width the word and the symbol need.
     var fitting: CGFloat {
-        ceil((title as NSString).size(withAttributes: [.font: Look.font(12, .medium)]).width) + (symbol == nil ? 22 : 42)
+        ceil((title as NSString).size(withAttributes: [.font: Self.font]).width) + (symbol == nil ? 26 : 40)
     }
 
     override func layout() {
         super.layout()
         withoutAnimation {
-            let left: CGFloat = symbol == nil ? 11 : 31
+            let right: CGFloat = symbol == nil ? 0 : 14
             label.contentsScale = dotScale
-            label.frame = CGRect(x: left, y: (bounds.height - 15) / 2 - 0.5, width: bounds.width - left - 8, height: 15)
-            glyph.frame = CGRect(x: 9, y: 0, width: 18, height: bounds.height)
+            label.frame = CGRect(x: 0, y: (bounds.height - 16) / 2 - 0.5, width: bounds.width - right, height: 16)
+            glyph.frame = CGRect(x: bounds.width - 24, y: 0.5, width: 14, height: bounds.height)
         }
         redraw()
     }
@@ -373,30 +393,16 @@ final class QuietButton: NSView {
 
     private func redraw() {
         setAccessibilityLabel(title)
-        let ink = isEnabled ? Look.label : Look.tertiary
         withoutAnimation {
             label.string = title
-            label.foregroundColor = ink.cg()
+            label.foregroundColor = (isEnabled ? Look.text : Look.tertiary).cg()
+            layer?.borderColor = (isEnabled ? Look.off : Look.line).cg()
             glyph.isHidden = symbol == nil
             if let symbol {
                 glyph.contentsScale = dotScale
-                glyph.contents = NSImage.symbol(symbol, pointSize: 11, weight: .semibold, color: (isEnabled ? Look.secondary.mixed(with: .white, hovering ? 0.5 : 0.2) : Look.tertiary).ns(), scale: dotScale)
+                glyph.contents = NSImage.symbol(symbol, pointSize: 8, weight: .bold, color: (isEnabled ? Look.secondary : Look.tertiary).ns(), scale: dotScale)
             }
         }
-        layer?.glide("backgroundColor", to: (pressed ? Look.buttonHover.mixed(with: .white, 0.08) : hovering && isEnabled ? Look.buttonHover : Look.button).cg())
+        layer?.glide("backgroundColor", to: (pressed ? Look.buttonHover : Look.button).cg(isEnabled && (hovering || pressed) ? 1 : 0))
     }
-}
-
-/// A card: the rounded panel a group of settings or a tool bar sits on.
-class CardView: FlippedView {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.backgroundColor = Look.cardTop.cg()
-        layer?.cornerRadius = Look.cardRadius
-        layer?.borderWidth = 1
-        layer?.borderColor = RGB.white.cg(0.07)
-    }
-
-    required init?(coder: NSCoder) { fatalError() }
 }

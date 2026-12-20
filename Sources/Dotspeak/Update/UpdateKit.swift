@@ -2,9 +2,6 @@ import AppKit
 
 /// Small things the update window is drawn with.
 extension Look {
-    /// The dark well a panel's contents sit in.
-    static let tray = RGB(0x101113)
-    static let trayRadius: CGFloat = 11
 }
 
 enum Words {

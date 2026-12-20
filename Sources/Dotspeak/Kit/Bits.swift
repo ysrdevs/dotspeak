@@ -28,10 +28,10 @@ extension NSMenuItem {
     }
 }
 
-/// A button with a word on it, in the accent.
-final class PillButton: NSView {
+/// The one button a page is for: lit, with a word on it.
+final class LitButton: NSView {
     var action: (() -> Void)?
-    var title: String { didSet { redraw() } }
+    var title: String { didSet { if title != oldValue { redraw(); superview?.needsLayout = true } } }
     private let label = CATextLayer()
     private var hovering = false { didSet { redraw() } }
     private var pressed = false {
@@ -42,20 +42,24 @@ final class PillButton: NSView {
     }
     private var tracking: NSTrackingArea?
 
-    static let height: CGFloat = 26
+    static let height: CGFloat = 28
+    private static let font = Look.font(12.5, .semibold)
 
     init(_ title: String, action: (() -> Void)? = nil) {
         self.title = title
         self.action = action
         super.init(frame: CGRect(x: 0, y: 0, width: 80, height: Self.height))
         wantsLayer = true
-        layer?.cornerRadius = Self.height / 2
+        layer?.cornerRadius = 7
         label.alignmentMode = .center
-        label.fontSize = 12
-        label.font = Look.font(12, .semibold)
+        label.fontSize = 12.5
+        label.font = Self.font
         label.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull()]
         layer?.addSublayer(label)
         setAccessibilityRole(.button)
+        NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.redraw() }
+        }
         redraw()
     }
 
@@ -67,14 +71,14 @@ final class PillButton: NSView {
 
     /// The width the word needs.
     var fitting: CGFloat {
-        ceil((title as NSString).size(withAttributes: [.font: Look.font(12, .semibold)]).width) + 28
+        ceil((title as NSString).size(withAttributes: [.font: Self.font]).width) + 28
     }
 
     override func layout() {
         super.layout()
         withoutAnimation {
             label.contentsScale = dotScale
-            label.frame = CGRect(x: 0, y: (bounds.height - 15) / 2 - 0.5, width: bounds.width, height: 15)
+            label.frame = CGRect(x: 0, y: (bounds.height - 16) / 2 - 0.5, width: bounds.width, height: 16)
         }
     }
 
@@ -105,7 +109,7 @@ final class PillButton: NSView {
         setAccessibilityLabel(title)
         withoutAnimation {
             label.string = title
-            label.foregroundColor = RGB(0x101113).cg()
+            label.foregroundColor = Look.ink.cg()
         }
         layer?.glide("backgroundColor", to: Look.accent.mixed(with: pressed ? .black : .white, pressed ? 0.12 : (hovering ? 0.14 : 0)).cg())
     }

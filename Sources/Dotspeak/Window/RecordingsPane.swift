@@ -1,11 +1,10 @@
 import AppKit
 
-/// The top of the recordings page: where a file is dropped or chosen, and how far the one being written is.
+/// The strip at the top of the recordings page: how many are kept, who writes them down, and the way to
+/// choose a file. While one is being written its button stops it.
 @MainActor
-final class DropCard: CardView {
-    static let height: CGFloat = 92
-
-    /// What the card says and offers, as things stand.
+final class DropHead: FlippedView {
+    /// What the page says and offers, as things stand.
     struct Face: Equatable {
         var title: String
         var detail: String
@@ -20,42 +19,27 @@ final class DropCard: CardView {
 
     static let invitation = "Drop a recording or a video here"
 
-    private let glyph = GlyphView(Dots.wave, pitch: 3)
-    let title = Make.label(size: 14, weight: .semibold, color: Look.text)
-    let detail = Make.label(size: 12, color: Look.secondary)
-    let button = QuietButton("Choose a File…")
-    private let track = CALayer.plain()
-    private let bar = CALayer.plain()
+    let kept = Readout()
+    let detail = Make.label(size: 12, color: Look.tertiary)
+    /// The button when it is what the page is for, and when it is not.
+    let choose = LitButton("Choose a File…")
+    let other = QuietButton("Stop")
     private(set) var face = Face(title: "", detail: "", button: "")
     private(set) var move = Move.choose
-    /// Lit while a file is held over the window.
-    var lit = false { didSet { if lit != oldValue { paint() } } }
     /// Debug: the model a picture says writes recordings down, where none is on the made-up Mac.
     static var pretendedWriter: Engine?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        // In a narrow window the line under the headline takes a second line and is not cut short.
-        detail.maximumNumberOfLines = 2
-        detail.lineBreakMode = .byWordWrapping
-        detail.cell?.wraps = true
-        detail.cell?.truncatesLastVisibleLine = true
-        track.backgroundColor = RGB.white.cg(0.08)
-        track.cornerRadius = 1.5
-        bar.cornerRadius = 1.5
-        layer?.addSublayer(track)
-        layer?.addSublayer(bar)
-        for view in [glyph, title, detail, button] as [NSView] { addSubview(view) }
-        button.action = { [weak self] in self?.press() }
-        NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.paint() }
-        }
+        for view in [kept, detail, choose, other] as [NSView] { addSubview(view) }
+        choose.action = { [weak self] in self?.press() }
+        other.action = { [weak self] in self?.press() }
         refresh()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// What the card says: of the one being written, of what went wrong, or how to begin.
+    /// What the page says: of the one being written, of what went wrong, or how to begin.
     static func face(work: Recordings.Work?, waiting: Int, problem: String?, writer: Engine?, language: String?) -> (face: Face, move: Move) {
         if let work {
             let more = waiting > 0 ? " · \(Words.count(waiting, "more waits", "more wait"))" : ""
@@ -73,22 +57,33 @@ final class DropCard: CardView {
         return (Face(title: Self.invitation, detail: "\(writer.title) writes down what is said, on this Mac\(tongue).", button: "Choose a File…"), .choose)
     }
 
+    /// What the strip says of how many are kept: a number and its words, or words alone.
+    static func kept(_ count: Int, keeps: Bool) -> (number: String, words: String) {
+        if !keeps { return ("", count == 0 ? "Nothing is kept. Settings can change that." : "Here until Dotspeak is quit: nothing is kept") }
+        return count == 0 ? ("", "The words are kept here, and the file is left as it is.") : ("\(count)", "kept, on this Mac only")
+    }
+
     func refresh() {
         let recordings = Recordings.shared
+        let stays = Self.kept(recordings.entries.count, keeps: Preferences.shared.historyLimit > 0)
+        kept.set(stays.number, stays.words)
         let writer = Self.pretendedWriter ?? Desk.here().first
         let next = Self.face(work: recordings.work, waiting: recordings.waiting.count, problem: recordings.problem, writer: writer,
                              language: writer.flatMap { Recordings.language(for: $0) })
         move = next.move
+        other.isEnabled = !(recordings.work?.stopping ?? false)
+        needsLayout = true
         guard next.face != face else { return }
         face = next.face
-        title.stringValue = face.title
-        detail.stringValue = face.detail
-        detail.textColor = (face.warns ? Look.red : Look.secondary).ns()
-        button.title = face.button
-        button.isEnabled = !(recordings.work?.stopping ?? false)
+        // While one is written its row says how it stands: the strip keeps to who writes, or what went wrong.
+        detail.stringValue = face.working ? "" : face.detail
+        detail.textColor = (face.warns ? Look.red : Look.tertiary).ns()
+        detail.toolTip = face.detail
+        choose.title = face.button
+        other.title = face.button
+        choose.isHidden = move == .stop
+        other.isHidden = move != .stop
         setAccessibilityLabel("\(face.title). \(face.detail)")
-        needsLayout = true
-        paint()
     }
 
     func press() {
@@ -99,59 +94,101 @@ final class DropCard: CardView {
         }
     }
 
-    private func paint() {
-        layer?.glide("borderColor", to: lit ? Look.accent.cg(0.9) : RGB.white.cg(0.07))
-        layer?.glide("backgroundColor", to: (lit ? Look.cardTop.mixed(with: Look.accent, 0.08) : Look.cardTop).cg())
-        withoutAnimation {
-            track.isHidden = !face.working
-            bar.isHidden = !face.working
-            bar.backgroundColor = Look.accent.cg()
-        }
-        placeBar()
+    override func layout() {
+        super.layout()
+        let y = ((bounds.height - LitButton.height) / 2).rounded()
+        choose.frame = CGRect(x: bounds.width - choose.fitting, y: y, width: choose.fitting, height: LitButton.height)
+        let wide = max(other.fitting, 64)
+        other.frame = CGRect(x: bounds.width - wide, y: y, width: wide, height: QuietButton.height)
+        let end = (move == .stop ? other.frame.minX : choose.frame.minX) - 16
+        let keptWide = min(kept.fitting, max(end, 0))
+        kept.frame = CGRect(x: 0, y: ((bounds.height - Readout.height) / 2).rounded(), width: keptWide, height: Readout.height)
+        let from = keptWide + 24
+        // Where the two say the same thing in a narrow window, the count gives way to nothing: the words are cut short.
+        detail.frame = CGRect(x: from, y: kept.frame.minY + 4.5, width: max(end - from, 0), height: 16)
+        detail.isHidden = end - from < 60
+    }
+}
+
+/// The recording that is being written down, at the head of the list: its name, how it stands, and how far.
+@MainActor
+final class WorkRow: FlippedView {
+    let name = Make.label(size: 14, color: Look.secondary)
+    let detail = Make.label(size: 12, color: Look.tertiary)
+    let bar = DotBar()
+    private let percent = DotDisplayLayer()
+    private let lamp = CALayer.plain()
+    private let rule = Make.rule()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        percent.unlit = nil
+        percent.align = .right
+        percent.columns = DotFont.columns("100%")
+        percent.pitch = 3
+        lamp.cornerRadius = 3
+        for sub in [rule, lamp, percent] as [CALayer] { layer?.addSublayer(sub) }
+        for view in [name, detail, bar] as [NSView] { addSubview(view) }
     }
 
-    private func placeBar() {
-        let left = title.frame.minX
-        let wide = max(button.frame.minX - 24 - left, 40)
-        withoutAnimation { track.frame = CGRect(x: left, y: bounds.height - 22, width: wide, height: 3) }
-        let lit = CGRect(x: left, y: bounds.height - 22, width: (wide * CGFloat(min(max(face.share ?? 0, 0), 1))).rounded(), height: 3)
-        if Motion.on, !bar.isHidden, bar.frame.width > 0, lit.width > bar.frame.width {
-            bar.glide("bounds", to: NSValue(rect: CGRect(origin: .zero, size: lit.size)), over: 0.3)
-            bar.glide("position", to: NSValue(point: lit.center), over: 0.3)
-        } else {
-            withoutAnimation { bar.frame = lit }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(_ face: DropHead.Face) {
+        name.stringValue = face.title
+        detail.stringValue = face.detail
+        bar.share = face.share ?? 0
+        withoutAnimation {
+            percent.lit = Look.accent
+            percent.set(face.share.map { ModelIntroRow.percent($0) } ?? "")
+            lamp.backgroundColor = Look.accent.cg()
         }
+        // The lamp breathes for as long as the work goes on.
+        if Motion.on, lamp.animation(forKey: "breathe") == nil {
+            let breathe = CABasicAnimation(keyPath: "opacity")
+            breathe.fromValue = 1
+            breathe.toValue = 0.3
+            breathe.duration = 0.8
+            breathe.autoreverses = true
+            breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            lamp.add(breathe, forKey: "breathe")
+        }
+        setAccessibilityLabel("\(face.title). \(face.detail)")
+        needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        let size = glyph.frame.size
-        glyph.frame = CGRect(x: 24, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
-        let wide = button.fitting
-        button.frame = CGRect(x: bounds.width - 20 - wide, y: ((bounds.height - QuietButton.height) / 2).rounded(), width: wide, height: QuietButton.height)
-        let left = glyph.frame.maxX + 20
-        let room = max(button.frame.minX - 20 - left, 60)
-        let needed = detail.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: room, height: 200)).height ?? 16
-        let tall: CGFloat = needed > 22 && !face.working ? 32 : 16
-        // With the bar under them the words sit a little higher.
-        let top: CGFloat = face.working ? 20 : ((bounds.height - 18 - 4 - tall) / 2).rounded()
-        title.frame = CGRect(x: left, y: top, width: room, height: 18)
-        detail.frame = CGRect(x: left, y: top + 22, width: room, height: tall)
-        placeBar()
+        let right = bounds.width - Look.edge
+        let middle = (bounds.height - 1) / 2
+        withoutAnimation {
+            percent.contentsScale = dotScale
+            percent.frame = CGRect(x: right - percent.size.width, y: (middle - percent.size.height / 2).rounded(), width: percent.size.width, height: percent.size.height)
+            lamp.frame = CGRect(x: Look.edge, y: 17, width: 6, height: 6)
+            rule.frame = CGRect(x: Look.column, y: bounds.height - 1, width: max(right - Look.column, 0), height: 1)
+        }
+        bar.frame = CGRect(origin: CGPoint(x: percent.frame.minX - 8 - DotBar.size.width, y: (middle - DotBar.size.height / 2).rounded()), size: DotBar.size)
+        let end = bar.frame.minX - 16
+        let nameWide = min(ceil(name.attributedStringValue.size().width) + 6, max((end - Look.column) * 0.6, 60))
+        name.frame = CGRect(x: Look.column, y: 11, width: nameWide, height: 18)
+        let from = Look.column + nameWide + 12
+        detail.frame = CGRect(x: from, y: 13, width: max(end - from, 0), height: 15)
     }
 }
 
-/// One recording in the list: how it begins, and a line of facts about it.
+/// One recording in the list: when, how it begins, and which file it was.
 @MainActor
 final class RecordingRow: HoverView {
-    static let height: CGFloat = 64
+    static let height: CGFloat = 41
 
-    let text = Make.label(size: 13, color: Look.label)
-    let facts = Make.label(size: 11.5, color: Look.tertiary)
+    let time = Make.label(size: 12, color: Look.tertiary)
+    let text = Make.label(size: 14, color: Look.text)
+    let meta = Make.label(size: 12, color: Look.tertiary)
     let copy = RoundButton(symbol: "doc.on.doc", help: "Copy")
     let save = RoundButton(symbol: "square.and.arrow.down", help: "Save As…")
     let delete = RoundButton(symbol: "trash", help: "Delete")
-    private let rule = CALayer.plain()
+    private let rule = Make.rule()
     private(set) var recording: Recording?
     var onOpen: (Recording) -> Void = { _ in }
     var onMenu: (Recording, NSEvent, NSView) -> Void = { _, _, _ in }
@@ -159,14 +196,12 @@ final class RecordingRow: HoverView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        text.maximumNumberOfLines = 2
-        text.lineBreakMode = .byWordWrapping
-        text.cell?.wraps = true
-        text.cell?.truncatesLastVisibleLine = true
-        rule.backgroundColor = RGB.white.cg(0.06)
+        time.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        meta.alignment = .right
+        meta.lineBreakMode = .byTruncatingMiddle
+        meta.wantsLayer = true
         layer?.addSublayer(rule)
-        for view in [text, facts, copy, save, delete] as [NSView] { addSubview(view) }
+        for view in [time, text, meta, copy, save, delete] as [NSView] { addSubview(view) }
         for button in [copy, save, delete] { button.isHidden = true }
         copy.action = { [weak self] in
             guard let self, let recording = self.recording else { return }
@@ -185,18 +220,26 @@ final class RecordingRow: HoverView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// The small line under a recording: when, which file, how much and how long.
+    /// Everything about a recording in one line: when, which file, how much and how long.
     static func facts(for recording: Recording, now: Date = Date()) -> String {
         [Words.when(recording.date, now: now), recording.name, Words.count(recording.words, "word", "words"), Words.length(recording.seconds)].joined(separator: " · ")
+    }
+
+    /// What its row says at the end: which file, and how long it runs.
+    static func meta(for recording: Recording) -> String {
+        "\(recording.name) · \(Words.length(recording.seconds))"
     }
 
     func set(_ recording: Recording, now: Date) {
         guard recording != self.recording else { return }
         self.recording = recording
+        time.stringValue = Words.time(recording.date)
         // Its beginning is enough to know it by.
         text.stringValue = String(recording.text.prefix(400)).replacingOccurrences(of: "\n\n", with: " ¶ ")
-        facts.stringValue = Self.facts(for: recording, now: now)
-        setAccessibilityLabel("\(recording.name). \(facts.stringValue)")
+        meta.stringValue = Self.meta(for: recording)
+        let facts = Self.facts(for: recording, now: now)
+        toolTip = facts
+        setAccessibilityLabel("\(recording.name). \(facts)")
         needsLayout = true
     }
 
@@ -204,7 +247,7 @@ final class RecordingRow: HoverView {
 
     override func hoverChanged() {
         for button in [copy, save, delete] { Motion.fade(button, shown: hovering) }
-        layer?.glide("backgroundColor", to: Look.button.cg(hovering ? 0.45 : 0))
+        Motion.fade(meta, shown: !hovering)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -224,48 +267,46 @@ final class RecordingRow: HoverView {
 
     override func layout() {
         super.layout()
-        let right = bounds.width - 8
-        let middle = ((bounds.height - 22) / 2).rounded()
+        let right = bounds.width - Look.edge
+        let middle = ((bounds.height - 1 - 22) / 2).rounded()
         for (index, button) in [delete, save, copy].enumerated() {
             button.frame = CGRect(x: right - 22 - CGFloat(index) * 28, y: middle, width: 22, height: 22)
         }
-        let wide = max(bounds.width - 16 - 92, 60)
-        let needed = text.cell?.cellSize(forBounds: CGRect(x: 0, y: 0, width: wide, height: 200)).height ?? 17
-        let tall: CGFloat = needed > 24 ? 34 : 17
-        let top = ((bounds.height - tall - 5 - 15) / 2).rounded()
-        text.frame = CGRect(x: 8, y: top, width: wide, height: tall)
-        facts.frame = CGRect(x: 8, y: top + tall + 5, width: wide, height: 15)
-        withoutAnimation { rule.frame = CGRect(x: 8, y: bounds.height - 1, width: bounds.width - 16, height: 1) }
+        let wide = min(ceil(meta.attributedStringValue.size().width) + 4, max((right - Look.column) * 0.42, 80))
+        meta.frame = CGRect(x: right - wide, y: 13, width: wide, height: 15)
+        time.frame = CGRect(x: Look.edge, y: 13, width: Look.column - Look.edge - 4, height: 15)
+        text.frame = CGRect(x: Look.column, y: 11, width: max(right - wide - 16 - Look.column, 60), height: 18)
+        withoutAnimation { rule.frame = CGRect(x: Look.column, y: bounds.height - 1, width: max(right - Look.column, 0), height: 1) }
     }
 }
 
-/// The recordings page: a place to drop a sound file or a film, and every one that was written down.
+/// The recordings page: a place to drop a sound file or a film, and every one that was written down, a day
+/// at a time.
 @MainActor
-final class RecordingsPane: FlippedView {
-    let card = DropCard()
-    private let title = Make.label("Recordings", size: 15, weight: .semibold, color: Look.text)
-    let facts = Make.label(size: 12.5, color: Look.secondary)
-    let clear = QuietButton("Clear")
-    private let scroll = NSScrollView()
+final class RecordingsPane: Page {
+    let card = DropHead()
+    /// How many are kept, as the strip says it.
+    var facts: Readout { card.kept }
+    let clear = TextButton("Clear")
+    private let scroll: NSScrollView
     private let list = FlippedView()
+    let working = WorkRow()
     let none = Make.label("Nothing written down yet", size: 20, weight: .semibold, color: Look.text)
     let how = Make.label("Drop a sound file or a video anywhere on this window.", size: 13, color: Look.secondary)
     private(set) var rows: [RecordingRow] = []
+    private var plan = HistoryPane.Plan()
+    private var heads: [NSTextField] = []
 
-    static let top: CGFloat = 20 + DropCard.height + 56
+    override var word: String { "DROP A FILE" }
 
     override init(frame: CGRect) {
+        scroll = Page.scroller(list)
         super.init(frame: frame)
-        wantsLayer = true
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.scrollerStyle = .overlay
-        scroll.documentView = list
-        scroll.automaticallyAdjustsContentInsets = false
         none.alignment = .center
         how.alignment = .center
-        for view in [card, title, facts, clear, scroll, none, how] as [NSView] { addSubview(view) }
+        for view in [card, scroll, none, how] as [NSView] { addSubview(view) }
+        list.addSubview(working)
+        list.addSubview(clear)
         clear.action = { [weak self] in self?.confirmClear() }
         for name in [Recordings.changed, Models.changed] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
@@ -276,22 +317,25 @@ final class RecordingsPane: FlippedView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// What the line beside the heading says.
-    static func kept(_ count: Int, keeps: Bool) -> String {
-        if !keeps { return count == 0 ? "Nothing is kept. Settings can change that." : "Here until Dotspeak is quit: nothing is kept" }
-        return count == 0 ? "The words are kept here, and the file is left as it is." : "\(count) kept, on this Mac only"
-    }
-
     func refresh() {
         let recordings = Recordings.shared
         card.refresh()
         let entries = recordings.entries
         let empty = entries.isEmpty
-        facts.stringValue = Self.kept(entries.count, keeps: Preferences.shared.historyLimit > 0)
+        let busy = card.face.working
+        working.isHidden = !busy
+        if busy { working.set(card.face) }
         clear.isHidden = empty
-        scroll.isHidden = empty
-        none.isHidden = !empty
-        how.isHidden = !empty
+        scroll.isHidden = empty && !busy
+        none.isHidden = !empty || busy
+        how.isHidden = !empty || busy
+        plan = HistoryPane.Plan(dates: entries.map(\.date), row: RecordingRow.height, now: HistoryPane.now())
+        heads.forEach { $0.removeFromSuperview() }
+        heads = plan.days.map { day in
+            let label = Make.heading(day.title)
+            list.addSubview(label)
+            return label
+        }
 
         // A recording that is still there keeps its row, so that it can travel to its new place.
         let moving = Motion.on && window != nil
@@ -367,23 +411,65 @@ final class RecordingsPane: FlippedView {
 
     override func layout() {
         super.layout()
-        let inset: CGFloat = 24
-        let top = Self.top
-        card.frame = CGRect(x: inset, y: 20, width: bounds.width - inset * 2, height: DropCard.height)
-        let under = card.frame.maxY + 22
-        let wide = ceil(title.attributedStringValue.size().width) + 6
-        title.frame = CGRect(x: inset, y: under, width: wide, height: 20)
-        facts.frame = CGRect(x: inset + wide + 6, y: under + 3, width: max(bounds.width - inset * 2 - wide - 110, 40), height: 16)
-        clear.frame = CGRect(x: bounds.width - inset - clear.fitting, y: under - 3, width: clear.fitting, height: QuietButton.height)
+        placeHead()
+        card.frame = CGRect(x: Look.edge, y: stripTop, width: bounds.width - Look.edge * 2, height: strip)
         scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0))
-        let tall = CGFloat(rows.count) * RecordingRow.height
-        list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(tall + 12, scroll.frame.height))
-        for (index, row) in rows.enumerated() {
-            row.frame = CGRect(x: 16, y: CGFloat(index) * RecordingRow.height, width: bounds.width - 32, height: RecordingRow.height)
+        // The one being written is at the head of the list, above the days.
+        var lead: CGFloat = 0
+        if !working.isHidden {
+            working.frame = CGRect(x: 0, y: 10, width: bounds.width, height: RecordingRow.height)
+            lead = 10 + RecordingRow.height - 10
         }
+        lead += HistoryPane.Plan.lead
+        for (index, head) in heads.enumerated() where index < plan.days.count {
+            head.frame = CGRect(x: Look.edge, y: lead + plan.days[index].y + 8, width: bounds.width - Look.edge * 2 - 80, height: 14)
+        }
+        clear.frame = CGRect(x: bounds.width - Look.edge - clear.fitting, y: lead + 7, width: clear.fitting, height: TextButton.height)
+        for (index, row) in rows.enumerated() where index < plan.rows.count {
+            row.frame = CGRect(x: 0, y: lead + plan.rows[index], width: bounds.width, height: RecordingRow.height)
+        }
+        list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(lead + plan.height + 16, scroll.frame.height))
         let y = max(((bounds.height - top - 60) / 2).rounded(), 12) + top
         none.frame = CGRect(x: 0, y: y, width: bounds.width, height: 26)
         how.frame = CGRect(x: 16, y: y + 32, width: bounds.width - 32, height: 18)
+    }
+}
+
+/// The words of a recording as they are read: a paragraph at a time, with the time it begins beside it and a
+/// hairline under it. The times are drawn beside the text and are no part of it, so what is selected and
+/// copied is the words alone.
+final class StampedText: NSTextView {
+    /// When each paragraph begins, as it is written. Empty when that is not known.
+    var stamps: [String] = [] { didSet { needsDisplay = true } }
+    /// How much room the times have before the words.
+    var gutter: CGFloat = 0
+
+    override func draw(_ dirtyRect: NSRect) {
+        if let layoutManager, textContainer != nil {
+            let text = string as NSString
+            let origin = textContainerOrigin
+            let ink: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular), .foregroundColor: Look.tertiary.ns()]
+            var index = 0
+            var ranges: [NSRange] = []
+            text.enumerateSubstrings(in: NSRange(location: 0, length: text.length), options: .byParagraphs) { piece, range, _, _ in
+                if piece?.trimmingCharacters(in: .whitespaces).isEmpty == false { ranges.append(range) }
+            }
+            for range in ranges {
+                defer { index += 1 }
+                let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+                guard glyphs.length > 0 else { continue }
+                let first = layoutManager.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: nil)
+                let last = layoutManager.lineFragmentRect(forGlyphAt: NSMaxRange(glyphs) - 1, effectiveRange: nil)
+                guard origin.y + last.maxY + 14 >= dirtyRect.minY, origin.y + first.minY <= dirtyRect.maxY else { continue }
+                if index < stamps.count {
+                    (stamps[index] as NSString).draw(at: CGPoint(x: origin.x, y: origin.y + first.minY + 2), withAttributes: ink)
+                }
+                guard index < ranges.count - 1 else { continue }
+                Look.line.ns().setFill()
+                CGRect(x: origin.x + gutter, y: (origin.y + last.maxY + 9).rounded(), width: max(bounds.width - origin.x * 2 - gutter, 0), height: 1).fill()
+            }
+        }
+        super.draw(dirtyRect)
     }
 }
 
@@ -411,13 +497,15 @@ final class RecordingWindow: NSObject, NSWindowDelegate {
 
     private let panel: Panel
     let root = Root()
-    let title = Make.label(size: 14, weight: .semibold, color: Look.text)
-    let facts = Make.label(size: 11.5, color: Look.tertiary)
+    /// The window's display: how many words, and how long the recording runs.
+    let board = Board(pitch: 4, rows: 11)
+    let title = Make.label(size: 16, weight: .semibold, color: Look.text)
+    let facts = Make.label(size: 12, color: Look.tertiary)
     private let scroll = NSScrollView()
-    let words = NSTextView()
-    let save = QuietButton("Save As…", symbol: "square.and.arrow.down")
-    let copy = PillButton("Copy")
-    private let rule = CALayer.plain()
+    let words = StampedText()
+    let save = QuietButton("Save As…", symbol: "chevron.down")
+    let copy = LitButton("Copy")
+    private let rules = [Make.rule(), Make.rule()]
     private(set) var recording: Recording?
 
     private override init() {
@@ -439,23 +527,26 @@ final class RecordingWindow: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onCancel = { [weak self] in self?.close() }
         root.wantsLayer = true
-        rule.backgroundColor = RGB.white.cg(0.07)
-        root.layer?.addSublayer(rule)
+        root.layer?.backgroundColor = Look.card.cg()
+        rules.forEach { root.layer?.addSublayer($0) }
+        // The words begin clear of the window's close button.
+        board.inset = 11
 
         words.isEditable = false
         words.isSelectable = true
         words.drawsBackground = false
-        words.textContainerInset = NSSize(width: 20, height: 14)
+        words.textContainerInset = NSSize(width: 24, height: 12)
         words.isVerticallyResizable = true
         words.isHorizontallyResizable = false
         words.autoresizingMask = [.width]
         words.textContainer?.widthTracksTextView = true
+        words.textContainer?.lineFragmentPadding = 0
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.documentView = words
-        for view in [title, facts, scroll, save, copy] as [NSView] { root.addSubview(view) }
+        for view in [board, title, facts, scroll, save, copy] as [NSView] { root.addSubview(view) }
         root.onLayout = { [weak self] in self?.layOut() }
         copy.action = { [weak self] in
             guard let self, let recording = self.recording else { return }
@@ -477,19 +568,60 @@ final class RecordingWindow: NSObject, NSWindowDelegate {
         Recordings.shared.saveItems(for: recording) { [weak self] in self?.panel }
     }
 
-    /// The words as they are shown: easy to read at length.
-    static func styled(_ text: String) -> NSAttributedString {
+    /// The words as they are shown: easy to read at length, and set in from the edge when their times are beside them.
+    static func styled(_ text: String, gutter: CGFloat = 0) -> NSAttributedString {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 4
-        style.paragraphSpacing = 2
-        return NSAttributedString(string: text, attributes: [.font: Look.font(14), .foregroundColor: Look.label.ns(), .paragraphStyle: style])
+        style.firstLineHeadIndent = gutter
+        style.headIndent = gutter
+        return NSAttributedString(string: text, attributes: [.font: Look.font(14), .foregroundColor: Look.text.ns(), .paragraphStyle: style])
+    }
+
+    /// When each paragraph of a recording begins, in seconds: a paragraph begins where the line of the
+    /// subtitles that holds its first words does. Empty when the lines and the paragraphs do not match up.
+    nonisolated static func starts(of recording: Recording) -> [Double] {
+        let paragraphs = recording.text.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let lines = recording.lines
+        guard !lines.isEmpty, !paragraphs.isEmpty else { return [] }
+        func letters(_ text: String) -> Int { text.unicodeScalars.filter { !CharacterSet.whitespacesAndNewlines.contains($0) }.count }
+        var starts: [Double] = []
+        var line = 0
+        var spent = 0
+        for paragraph in paragraphs {
+            guard line < lines.count else { return [] }
+            starts.append(lines[line].start)
+            var need = letters(paragraph)
+            while need > 0, line < lines.count {
+                let has = letters(lines[line].text) - spent
+                if has <= need {
+                    need -= has
+                    line += 1
+                    spent = 0
+                } else {
+                    spent += need
+                    need = 0
+                }
+            }
+        }
+        return starts
+    }
+
+    /// What the display says of a recording: how many words, and how long it runs.
+    static func word(for recording: Recording) -> (word: String, side: String) {
+        ("\(recording.words) \(recording.words == 1 ? "WORD" : "WORDS")", Recordings.stamp(recording.seconds))
     }
 
     func open(_ recording: Recording) {
         self.recording = recording
         title.stringValue = recording.name
-        facts.stringValue = [Words.when(recording.date, now: HistoryPane.now()), Words.count(recording.words, "word", "words"), Words.length(recording.seconds), "Written down by \(recording.model)"].joined(separator: " · ")
-        words.textStorage?.setAttributedString(Self.styled(recording.text))
+        facts.stringValue = [Words.when(recording.date, now: HistoryPane.now()), "Written down by \(recording.model)"].joined(separator: " · ")
+        let says = Self.word(for: recording)
+        board.set(says.word, side: says.side)
+        let stamps = Self.starts(of: recording).map(Recordings.stamp)
+        let gutter: CGFloat = stamps.isEmpty ? 0 : (recording.seconds >= 3600 ? 68 : 56)
+        words.gutter = gutter
+        words.stamps = stamps
+        words.textStorage?.setAttributedString(Self.styled(recording.text, gutter: gutter))
         words.scroll(.zero)
         if MainWindow.offScreen {
             panel.setFrameOrigin(CGPoint(x: -30000, y: -30000))
@@ -516,16 +648,22 @@ final class RecordingWindow: NSObject, NSWindowDelegate {
 
     private func layOut() {
         let bounds = root.bounds
-        let inset: CGFloat = 20
-        title.frame = CGRect(x: inset, y: 34, width: bounds.width - inset * 2, height: 19)
-        facts.frame = CGRect(x: inset, y: 56, width: bounds.width - inset * 2, height: 16)
-        let foot = PillButton.height + inset * 2
-        scroll.frame = CGRect(x: 0, y: 84, width: bounds.width, height: max(bounds.height - 84 - foot, 40))
-        withoutAnimation { rule.frame = CGRect(x: 0, y: scroll.frame.maxY, width: bounds.width, height: 1) }
-        let y = bounds.height - inset - PillButton.height
-        let wide = max(copy.fitting, 76)
-        copy.frame = CGRect(x: bounds.width - inset - wide, y: y, width: wide, height: PillButton.height)
-        save.frame = CGRect(x: copy.frame.minX - 8 - save.fitting, y: y, width: save.fitting, height: PillButton.height)
+        let inset: CGFloat = 24
+        board.frame = CGRect(x: 0, y: 0, width: bounds.width, height: board.tall)
+        let under = board.tall
+        title.frame = CGRect(x: inset, y: under + 15, width: bounds.width - inset * 2, height: 21)
+        facts.frame = CGRect(x: inset, y: under + 40, width: bounds.width - inset * 2, height: 16)
+        let top = under + 68
+        let foot: CGFloat = 50
+        scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top - foot, 40))
+        withoutAnimation {
+            rules[0].frame = CGRect(x: inset, y: top - 1, width: max(bounds.width - inset * 2, 0), height: 1)
+            rules[1].frame = CGRect(x: 0, y: scroll.frame.maxY, width: bounds.width, height: 1)
+        }
+        let y = bounds.height - 11 - LitButton.height
+        let wide = max(copy.fitting, 72)
+        copy.frame = CGRect(x: bounds.width - inset - wide, y: y, width: wide, height: LitButton.height)
+        save.frame = CGRect(x: copy.frame.minX - 8 - save.fitting, y: y, width: save.fitting, height: QuietButton.height)
     }
 
     func windowWillClose(_ notification: Notification) {

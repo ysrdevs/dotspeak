@@ -23,8 +23,13 @@ final class PermissionControl: FlippedView {
     }
 
     let kind: Kind
-    let status = Make.label(size: 12.5, weight: .medium, color: Look.accent)
+    let status = Make.label(size: 13, color: Look.text)
     let button = QuietButton("Allow")
+    /// Lit beside the word when there is nothing left to do.
+    private let lamp = CALayer.plain()
+    private var lit = false
+    /// Whether the lamp is shown: a row that has a lamp of its own shows the word alone.
+    var showsLamp = true { didSet { needsLayout = true } }
     /// Called when the answer may have changed, so whoever shows the control can say so too.
     var onChange: () -> Void = {}
     private var watch: Timer?
@@ -33,6 +38,9 @@ final class PermissionControl: FlippedView {
     init(_ kind: Kind) {
         self.kind = kind
         super.init(frame: CGRect(x: 0, y: 0, width: 80, height: QuietButton.height))
+        wantsLayer = true
+        lamp.cornerRadius = 3
+        layer?.addSublayer(lamp)
         addSubview(status)
         addSubview(button)
         button.action = { [weak self] in self?.press() }
@@ -121,7 +129,9 @@ final class PermissionControl: FlippedView {
             if use != 0 { (colour, press) = (Look.secondary, "Open Keyboard Settings") }
         }
         status.stringValue = word
-        status.textColor = colour.ns()
+        // The lamp is what is lit: the word beside it is plain.
+        lit = showsLamp && colour == Look.accent && !word.isEmpty
+        status.textColor = (lit ? Look.text : colour).ns()
         status.isHidden = word.isEmpty
         button.isHidden = press == nil
         if let press { button.title = press }
@@ -135,7 +145,7 @@ final class PermissionControl: FlippedView {
 
     /// The width the word and the button need.
     var fitting: CGFloat {
-        let word = status.isHidden ? 0 : ceil(status.attributedStringValue.size().width) + 6
+        let word = status.isHidden ? 0 : ceil(status.attributedStringValue.size().width) + 6 + (lit ? 13 : 0)
         let press = button.isHidden ? 0 : button.fitting
         return word + (word > 0 && press > 0 ? 10 : 0) + press
     }
@@ -146,7 +156,13 @@ final class PermissionControl: FlippedView {
         button.frame = CGRect(x: bounds.width - press, y: 0, width: press, height: QuietButton.height)
         let right = button.isHidden ? bounds.width : button.frame.minX - 10
         let word = ceil(status.attributedStringValue.size().width) + 6
-        status.frame = CGRect(x: right - word, y: (bounds.height - 17) / 2, width: word, height: 17)
+        status.alignment = .right
+        status.frame = CGRect(x: right - word, y: ((bounds.height - 17) / 2).rounded(), width: word, height: 17)
+        withoutAnimation {
+            lamp.isHidden = !lit || status.isHidden
+            lamp.backgroundColor = Look.accent.cg()
+            lamp.frame = CGRect(x: status.frame.minX - 9, y: bounds.height / 2 - 3, width: 6, height: 6)
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -178,24 +194,24 @@ final class PermissionControl: FlippedView {
 /// One permission on the welcome page: what it is, how much Dotspeak needs it, what for, and where it stands.
 @MainActor
 final class PermissionRow: FlippedView {
-    let name = Make.label(size: 13.5, weight: .semibold, color: Look.text)
-    let need = Make.label(size: 9.5, weight: .semibold, color: Look.tertiary)
-    let why = Make.label(size: 12.5, color: Look.secondary)
+    let name = Make.label(size: 14, weight: .semibold, color: Look.text)
+    let need = Make.label(size: 10, weight: .semibold, color: Look.tertiary)
+    let why = Make.label(size: 12, color: Look.secondary)
     let control: PermissionControl
     private let lamp = CALayer.plain()
-    private let rule = CALayer.plain()
-    var ruled = true { didSet { rule.isHidden = !ruled } }
+    private let rule = Make.rule()
 
-    static let height: CGFloat = 82
+    static let height: CGFloat = 74
 
     init(_ kind: PermissionControl.Kind) {
         control = PermissionControl(kind)
+        control.showsLamp = false
         super.init(frame: .zero)
         wantsLayer = true
         why.maximumNumberOfLines = 2
         why.lineBreakMode = .byWordWrapping
         why.cell?.wraps = true
-        rule.backgroundColor = RGB.white.cg(0.06)
+        lamp.cornerRadius = 4
         layer?.addSublayer(lamp)
         layer?.addSublayer(rule)
         for view in [name, need, why, control] as [NSView] { addSubview(view) }
@@ -203,11 +219,10 @@ final class PermissionRow: FlippedView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    /// Sets the words, and lights the dot when there is nothing left to do.
+    /// Sets the words, and lights the lamp when there is nothing left to do.
     func set(name: String, need: String, needed: Bool, why: String) {
         self.name.stringValue = name
-        self.need.stringValue = need.uppercased()
-        self.need.textColor = (needed ? Look.accent : Look.tertiary).ns()
+        self.need.attributedStringValue = Make.caps(need, size: 10, color: needed ? Look.secondary : Look.tertiary)
         self.why.stringValue = why
         control.refresh()
         setAccessibilityLabel("\(name), \(need). \(why) \(control.words)")
@@ -216,23 +231,17 @@ final class PermissionRow: FlippedView {
 
     override func layout() {
         super.layout()
-        let left: CGFloat = 44
+        let left = ModelIntroRow.left
         let size = control.frame.size
-        control.frame = CGRect(x: bounds.width - 18 - size.width, y: ((bounds.height - size.height) / 2).rounded(), width: size.width, height: size.height)
+        control.frame = CGRect(x: bounds.width - size.width, y: ((bounds.height - 1 - size.height) / 2).rounded(), width: size.width, height: size.height)
         let wide = ceil(name.attributedStringValue.size().width) + 4
-        name.frame = CGRect(x: left, y: 14, width: wide, height: 18)
-        need.frame = CGRect(x: left + wide + 6, y: 18, width: 140, height: 13)
-        why.frame = CGRect(x: left, y: 36, width: max(control.frame.minX - left - 20, 80), height: 34)
+        name.frame = CGRect(x: left, y: 11, width: wide, height: 18)
+        need.frame = CGRect(x: left + wide + 8, y: 14.5, width: 140, height: 13)
+        why.frame = CGRect(x: left, y: 32, width: max(control.frame.minX - left - 20, 80), height: 32)
         withoutAnimation {
-            let lit = control.allowed
-            lamp.frame = CGRect(x: 20, y: 18, width: 10, height: 10)
-            lamp.cornerRadius = 5
-            lamp.backgroundColor = lit ? Look.accent.cg() : RGB.white.cg(0.12)
-            lamp.shadowColor = Look.accent.cg()
-            lamp.shadowOpacity = lit ? 0.7 : 0
-            lamp.shadowRadius = 4
-            lamp.shadowOffset = .zero
-            rule.frame = CGRect(x: 18, y: bounds.height - 1, width: bounds.width - 36, height: 1)
+            lamp.frame = CGRect(x: 1, y: 16, width: 8, height: 8)
+            lamp.backgroundColor = control.allowed ? Look.accent.cg() : Look.off.cg()
+            rule.frame = CGRect(x: left, y: bounds.height - 1, width: max(bounds.width - left, 0), height: 1)
         }
     }
 }

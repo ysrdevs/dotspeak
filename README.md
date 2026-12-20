@@ -49,7 +49,7 @@ A model writes while you speak. The words panel shows the model's own words, and
 
 Transcribe 2 is the large model Nano is the small one of: slower, though still about a second for half a minute of speech on a recent Mac, and it wants about 3 GB of memory.
 
-A model is in memory while you use it and for five minutes after the last dictation. Then it is let go, and loaded again when the key goes down. The microphone does not wait for it: what you say meanwhile is kept and written when the model is there, so nothing is lost, and the first words show about half a second later than usual with Nano and about two seconds later with Transcribe 2. **Keep in memory** in Settings sets how long, or Always.
+A model stays in memory while this Mac is in use, so a dictation does not wait for it. It is let go when the Mac has been left alone for half an hour, or when macOS runs short of memory, and is back when you are, or when there is room again. Opened at login, it is loaded a few seconds later. **Keep in memory** in Settings can instead let it go one, five or thirty minutes after the last dictation, or never. Let go, it is loaded again when the key goes down. The microphone does not wait for it: what you say meanwhile is kept and written when the model is there, so nothing is lost, and the first words show about half a second later than usual with Nano and about two seconds later with Transcribe 2.
 
 ## Things you can say
 

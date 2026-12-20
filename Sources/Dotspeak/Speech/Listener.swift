@@ -13,6 +13,9 @@ final class Listener: @unchecked Sendable {
     var onHeard: ((String) -> Void)?
     /// How loud the voice is right now, from 0 to 1, on the main thread.
     var onLevel: ((Float) -> Void)?
+    /// The voice in finer pieces than `onLevel`: the levels of one buffer of sound in order, and how many
+    /// seconds each of them lasts. A meter that follows these moves with the voice, and not a buffer at a time.
+    var onVoice: (([Float], Double) -> Void)?
     /// How things stand, in a few words, on the main thread: "Fetching English from Apple".
     var onNote: ((String) -> Void)?
     /// Something went wrong, in a few words, on the main thread. The dictation is over.
@@ -299,6 +302,26 @@ final class Listener: @unchecked Sendable {
         return level(rms: (sum / Float(buffer.frameLength)).squareRoot())
     }
 
+    /// How loud a piece is from moment to moment: a level for about every fiftieth of a second of it, and how
+    /// long each of them lasts.
+    static func levels(_ buffer: AVAudioPCMBuffer) -> (levels: [Float], each: Double) {
+        let frames = Int(buffer.frameLength)
+        let rate = buffer.format.sampleRate
+        guard let samples = buffer.floatChannelData?[0], frames > 0, rate > 0 else { return ([], 0) }
+        let parts = max(Int((Double(frames) / rate * 50).rounded()), 1)
+        let size = frames / parts
+        guard size > 0 else { return ([level(buffer)], Double(frames) / rate) }
+        var levels: [Float] = []
+        for part in 0..<parts {
+            let from = part * size
+            let to = part == parts - 1 ? frames : from + size
+            var sum: Float = 0
+            for i in from..<to { sum += samples[i] * samples[i] }
+            levels.append(level(rms: (sum / Float(to - from)).squareRoot()))
+        }
+        return (levels, Double(frames) / rate / Double(parts))
+    }
+
     /// From about -52 dB, where a quiet room sits, to -12 dB.
     static func level(rms: Float) -> Float {
         guard rms > 0 else { return 0 }
@@ -319,6 +342,8 @@ final class Listener: @unchecked Sendable {
             lastLevel = now
             main { self.onLevel?(level) }
         }
+        let voice = Self.levels(piece)
+        main { self.onVoice?(voice.levels, voice.each) }
     }
 
     private static let plain = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
@@ -521,6 +546,7 @@ final class Listener: @unchecked Sendable {
             beat += 1
             if beat == 1 { self.onFirstSound?() }
             self.onLevel?(0.35 + 0.3 * Float(abs(sin(Double(beat) * 0.9))))
+            self.onVoice?([0.35 + 0.3 * Float(abs(sin(Double(beat) * 0.9)))], 0.05)
             if beat % 3 == 0, shown < words.count {
                 shown += 1
                 self.onHeard?(words.prefix(shown).joined(separator: " "))

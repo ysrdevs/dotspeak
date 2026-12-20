@@ -10,6 +10,11 @@ enum DotFont {
         glyphs[character] ?? glyphs[Character(String(character).uppercased())] ?? blank
     }
 
+    /// Whether the displays have a shape for this character.
+    static func has(_ character: Character) -> Bool {
+        glyphs[character] != nil || glyphs[Character(String(character).uppercased())] != nil
+    }
+
     /// How many dots wide `text` is, with one empty column between characters.
     static func columns(_ text: String) -> Int {
         max(text.count * (width + 1) - 1, 0)

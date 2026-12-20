@@ -2,12 +2,13 @@ import AppKit
 
 /// The voice as a short row of bars made of dots, newest on the right.
 ///
-/// The dots are a mask over plain bars: when the voice changes only the bars' heights are set, and nothing is
-/// drawn again.
+/// While a dictation is heard it follows the voice at the screen's own pace: the newest bar goes quickly up to
+/// what is heard and slowly down again, a dot at the end of a bar can be partly lit, and the bars move along
+/// many times a second.
 ///
 /// The small one shows it from the middle instead: the newest moment there, and older ones further out on both
 /// sides, lower the further they are.
-final class MeterView: NSView {
+final class MeterView: NSView, VoiceFollower {
     static let columns = 21
     static let rows = 7
     static let pitch: CGFloat = 3
@@ -22,37 +23,37 @@ final class MeterView: NSView {
     var size: CGSize { Self.size(columns: columns) }
     /// The dots that are not lit, behind the ones that are.
     var showsGrid = true { didSet { unlit.isHidden = !showsGrid } }
+    /// Whether it follows the voice it is told of. Off, what it hears goes unseen.
+    var listens = false { didSet { if !listens, case .voice = motion { halt() } } }
 
     private let unlit = CALayer.plain()
-    private let lit = CALayer.plain()
-    private let dots = CALayer.plain()
-    private var bars: [CALayer] = []
-    private(set) var levels: [Float]
-    /// True while the levels are a wave of the meter's own, which is drawn as it is.
-    private var waving = false
-    var colour = Look.accent { didSet { if colour != oldValue { paint() } } }
+    private let bars: DotBars
+    private var track: VoiceTrack
+    /// The voice a column at a time, the newest last.
+    var levels: [Float] { track.levels }
+    var colour = Look.accent { didSet { if colour != oldValue { bars.colour = colour } } }
     private var drawnScale: CGFloat = 0
-    private var ticker: Timer?
+
+    private enum Moving { case none, voice, wave(once: Bool) }
+    private var motion = Moving.none
+    private var link: CADisplayLink?
+    private var last: CFTimeInterval = 0
     private var began: CFTimeInterval = 0
-    private var once = false
+    /// What a wave of the meter's own looks like right now. Nil while it shows a voice.
+    private var wave: [Float]?
     /// True while the meter moves by itself.
-    var isMoving: Bool { ticker != nil }
+    var isMoving: Bool { if case .wave = motion { return true } else { return false } }
 
     init(columns: Int = MeterView.columns, fromMiddle: Bool = false) {
         self.columns = columns
         self.fromMiddle = fromMiddle
-        levels = [Float](repeating: 0, count: columns)
+        track = VoiceTrack(columns: columns)
+        bars = DotBars(columns: columns, rows: Self.rows, pitch: Self.pitch)
         super.init(frame: CGRect(origin: .zero, size: Self.size(columns: columns)))
         wantsLayer = true
         layer?.addSublayer(unlit)
-        layer?.addSublayer(lit)
-        lit.mask = dots
-        for _ in 0..<columns {
-            let bar = CALayer.plain()
-            lit.addSublayer(bar)
-            bars.append(bar)
-        }
-        paint()
+        layer?.addSublayer(bars)
+        bars.colour = colour
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -65,16 +66,14 @@ final class MeterView: NSView {
         withoutAnimation {
             let frame = CGRect(origin: .zero, size: size)
             unlit.frame = frame
-            lit.frame = frame
-            dots.frame = frame
+            bars.frame = frame
             if scale != drawnScale {
                 drawnScale = scale
                 unlit.contentsScale = scale
-                dots.contentsScale = scale
                 unlit.contents = Dots.grid(columns: columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.08))
-                dots.contents = Dots.grid(columns: columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg())
             }
         }
+        bars.fit(scale: scale)
         place()
     }
 
@@ -83,34 +82,55 @@ final class MeterView: NSView {
         needsLayout = true
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { halt() }
+    }
+
     /// How many dots high a level is: one for silence, the whole height for a raised voice.
     static func height(_ level: Float) -> Int {
         1 + 2 * Int((min(max(level, 0), 1) * Float(rows / 2)).rounded())
     }
 
-    /// One more moment of the voice: everything moves one place to the left.
+    /// One more moment of the voice, at once: everything moves one place to the left.
     func push(_ level: Float) {
-        stop()
-        levels.removeFirst()
-        levels.append(level)
+        halt()
+        track.push(level)
         place()
     }
 
     func set(_ levels: [Float]) {
-        stop()
-        // The newest is on the right: what there is no voice for is silence before it.
-        self.levels = Array(([Float](repeating: 0, count: columns) + levels).suffix(columns))
+        halt()
+        track.set(levels)
         place()
     }
 
     /// Silence: one line of dots.
     func rest() { set([]) }
 
+    /// More of the voice, in order, each level lasting `each` seconds. The meter moves towards it by itself.
+    func hear(_ levels: [Float], each: Double) {
+        guard listens, !levels.isEmpty else { return }
+        guard Motion.on, window != nil else {
+            // Where nothing moves, the newest is simply there.
+            halt()
+            track.push(levels.max() ?? 0)
+            place()
+            return
+        }
+        if case .wave = motion { halt() }
+        track.hear(levels, each: each)
+        if case .none = motion {
+            motion = .voice
+            run()
+        }
+    }
+
     /// While the words are being written down: a wave that keeps crossing from the left.
-    func think() { run(once: false) }
+    func think() { wave(once: false) }
 
     /// When they are typed: one quick wave across, and then silence.
-    func sweep() { run(once: true) }
+    func sweep() { wave(once: true) }
 
     /// How far across the wave's top is after `time`, in columns: it starts and ends out of sight.
     static func head(at time: CFTimeInterval, period: CFTimeInterval, columns: Int = MeterView.columns) -> Double {
@@ -125,39 +145,58 @@ final class MeterView: NSView {
         }
     }
 
-    private func run(once: Bool) {
-        guard Motion.on else {
+    private func wave(once: Bool) {
+        guard Motion.on, window != nil else {
             rest()
             return
         }
-        if ticker != nil, self.once == once { return }
-        stop()
-        self.once = once
+        if case .wave(let was) = motion, was == once { return }
+        halt()
+        motion = .wave(once: once)
         began = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.step() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        ticker = timer
-        step()
+        run()
+        step(0)
     }
 
-    private func step() {
-        let time = CACurrentMediaTime() - began
-        let period: CFTimeInterval = once ? 0.42 : 0.95
-        if once, time >= period {
-            rest()
+    private func run() {
+        guard link == nil else { return }
+        let next = displayLink(target: self, selector: #selector(tick(_:)))
+        next.add(to: .main, forMode: .common)
+        link = next
+        last = 0
+    }
+
+    /// Stops moving, and shows the voice as it stands.
+    private func halt() {
+        link?.invalidate()
+        link = nil
+        motion = .none
+        wave = nil
+    }
+
+    @objc private func tick(_ link: CADisplayLink) {
+        let now = link.targetTimestamp
+        let time = last == 0 ? 0 : min(now - last, 0.05)
+        last = now
+        step(time)
+    }
+
+    private func step(_ time: CFTimeInterval) {
+        switch motion {
+        case .none:
             return
+        case .voice:
+            track.step(time)
+        case .wave(let once):
+            let since = CACurrentMediaTime() - began
+            let period: CFTimeInterval = once ? 0.42 : 0.95
+            if once, since >= period {
+                rest()
+                return
+            }
+            wave = Self.wave(head: Self.head(at: since, period: period, columns: columns), columns: columns)
         }
-        levels = Self.wave(head: Self.head(at: time, period: period, columns: columns), columns: columns)
-        waving = true
         place()
-    }
-
-    private func stop() {
-        ticker?.invalidate()
-        ticker = nil
-        waving = false
     }
 
     /// The voice as it is drawn from the middle: the newest moment there, and each older one a column further
@@ -170,18 +209,8 @@ final class MeterView: NSView {
         }
     }
 
-    private func paint() {
-        withoutAnimation { bars.forEach { $0.backgroundColor = colour.cg() } }
-    }
-
     private func place() {
-        withoutAnimation {
-            let shown = fromMiddle && !waving ? Self.outwards(levels) : levels
-            for (column, bar) in bars.enumerated() {
-                let tall = Self.height(shown[column])
-                bar.frame = CGRect(x: CGFloat(column) * Self.pitch, y: CGFloat((Self.rows - tall) / 2) * Self.pitch, width: Self.pitch, height: CGFloat(tall) * Self.pitch)
-            }
-        }
+        bars.set(levels: wave ?? (fromMiddle ? Self.outwards(track.levels) : track.levels))
     }
 }
 
@@ -195,7 +224,7 @@ final class HudView: FlippedView {
     nonisolated static let size = CGSize(width: 328, height: tall)
     /// The pill.
     nonisolated static let pill = CGSize(width: 70, height: 34)
-    static let pillFill = RGB(0x1B1B1D)
+    static let pillFill = RGB(0x151517)
 
     let meter = MeterView()
     /// The pill's own meter: fewer columns, the voice from the middle outwards, and no dots where it is silent.
@@ -235,8 +264,8 @@ final class HudView: FlippedView {
         }
         if isPill { line.isHidden = true }
         withoutAnimation {
-            layer?.backgroundColor = (isPill ? HudView.pillFill : Look.well).cg(0.97)
-            layer?.borderColor = RGB.white.cg(isPill ? 0.16 : 0.12)
+            layer?.backgroundColor = (isPill ? HudView.pillFill : Look.card).cg(0.97)
+            layer?.borderColor = RGB.white.cg(isPill ? 0.16 : 0.13)
             layer?.shadowOpacity = isPill ? 0.35 : 0.5
             layer?.shadowRadius = isPill ? 8 : 14
             layer?.shadowOffset = CGSize(width: 0, height: isPill ? 3 : 6)
@@ -257,7 +286,7 @@ final class HudView: FlippedView {
         // The line waits until the card has grown enough to hold it.
         Motion.fade(line, shown: !isPill, over: 0.18, after: 0.07)
         line.frame = CGRect(x: left, y: 28, width: bounds.width - 14 - left, height: 16)
-        layer?.cornerRadius = isPill ? bounds.height / 2 : min(16, bounds.height / 2)
+        layer?.cornerRadius = isPill ? bounds.height / 2 : min(14, bounds.height / 2)
     }
 
     /// What is on screen: the pill, unless there are words to show. Those are what is heard, when that is
@@ -312,6 +341,9 @@ final class HudView: FlippedView {
         line.textColor = (words.said ? Look.label : Look.secondary).ns()
         meter.colour = words.colour
         small.colour = words.colour
+        let hears = state == .listening || state == .locked
+        meter.listens = hears
+        small.listens = hears
         switch state {
         case .listening, .locked: break
         case .writing:
@@ -391,10 +423,10 @@ final class Hud {
 
     /// Follows the dictation from here on.
     func start() {
-        Dictation.shared.onLevel = { [weak self] level in
-            self?.view.meter.push(level)
-            self?.view.small.push(level)
-        }
+        // The voice goes to everything that shows it: the pill, and the display of the window when it is open.
+        Voice.shared.add(view.meter)
+        Voice.shared.add(view.small)
+        Dictation.shared.onVoice = { levels, each in Voice.shared.feed(levels, each: each) }
         NotificationCenter.default.addObserver(forName: .dictationChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }

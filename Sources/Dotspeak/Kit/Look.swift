@@ -65,28 +65,47 @@ enum Accent: String, CaseIterable, Identifiable {
 /// The look every part of the app is drawn from. All lengths are in points.
 enum Look {
     // Surfaces
-    static let card = RGB(0x191A1C)
-    static let cardTop = RGB(0x1F2023)
-    static let well = RGB(0x101113)
-    static let button = RGB(0x28292B)
-    static let buttonHover = RGB(0x38393D)
-    static let tile = RGB(0x232427)
+    /// The window's ground. Nothing sits on a card: rows lie straight on it, a hairline apart.
+    static let card = RGB(0x0C0C0D)
+    /// A place to type.
+    static let well = RGB(0x131315)
+    static let button = RGB(0x1A1A1D)
+    static let buttonHover = RGB(0x242428)
+    /// The side of the window.
+    static let rail = RGB(0x09090A)
+    /// A hairline between rows.
+    static let line = RGB(0x1E1E21)
+    /// The face of a display, and a dot of it that is not lit.
+    static let face = RGB(0x101012)
+    static let dim = RGB(0x1B1B1E)
+    /// A marker, a lamp or an outline that is not lit.
+    static let off = RGB(0x2A2A2E)
 
     // Text
-    static let text = RGB(0xF2F3F5)
-    static let label = RGB(0xE6E7E9)
-    static let secondary = RGB(0x8E9093)
-    static let tertiary = RGB(0x6B6D70)
+    static let text = RGB(0xF2F2F3)
+    static let label = RGB(0xEDEDEE)
+    static let secondary = RGB(0x9A9CA0)
+    static let tertiary = RGB(0x6F7175)
     static let red = RGB(0xE5484D)
 
     // Geometry
     static let cardRadius: CGFloat = 16
-    static let inset: CGFloat = 14
     /// Dots of the small displays: two points apart, so a dot is a whole pixel on any screen.
     static let displayPitch: CGFloat = 2
 
-    /// The colour in use.
+    /// The colour in use. It means lit: dots that are on, and the one thing a page is for.
     static var accent: RGB { Preferences.shared.accent.rgb }
+    /// What is written on something lit.
+    static var ink: RGB { accent.mixed(with: .black, 0.9) }
+
+    // The one row every list is made of: what it is filed under, the words, and what there is to add.
+    static let rowHeight: CGFloat = 41
+    /// Where a page begins and ends, and where a row's words begin.
+    static let edge: CGFloat = 32
+    static let column: CGFloat = 96
+
+    /// How far apart the dots of small lettering are: whole pixels on any screen.
+    static func fine(_ scale: CGFloat) -> CGFloat { 3 }
 
     static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
         .systemFont(ofSize: size, weight: weight)

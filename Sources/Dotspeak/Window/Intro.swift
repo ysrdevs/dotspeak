@@ -1,11 +1,11 @@
 import AppKit
 
-/// How far along something is, as a row of dots lit from the left, with a glint that keeps crossing the lit ones.
+/// How far along something is, as two rows of dots lit from the left, with a glint that keeps crossing the lit ones.
 @MainActor
 final class DotBar: NSView {
-    static let columns = 40
-    static let rows = 3
-    static let pitch: CGFloat = 3
+    static let columns = 26
+    static let rows = 2
+    static let pitch: CGFloat = 4
     static let size = CGSize(width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch)
 
     private let unlit = CALayer.plain()
@@ -26,7 +26,7 @@ final class DotBar: NSView {
         fill.anchorPoint = .zero
         fill.masksToBounds = true
         lit.addSublayer(fill)
-        glint.colors = [RGB.white.cg(0), RGB.white.cg(0.7), RGB.white.cg(0)]
+        glint.colors = [RGB.white.cg(0), RGB.white.cg(0.6), RGB.white.cg(0)]
         glint.startPoint = CGPoint(x: 0, y: 0.5)
         glint.endPoint = CGPoint(x: 1, y: 0.5)
         glint.actions = ["position": NSNull(), "bounds": NSNull()]
@@ -59,7 +59,7 @@ final class DotBar: NSView {
                 drawnScale = scale
                 unlit.contentsScale = scale
                 dots.contentsScale = scale
-                unlit.contents = Dots.grid(columns: Self.columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.1))
+                unlit.contents = Dots.grid(columns: Self.columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: Look.off.cg())
                 dots.contents = Dots.grid(columns: Self.columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg())
             }
         }
@@ -100,23 +100,30 @@ final class DotBar: NSView {
     }
 }
 
-/// Which page of several is shown: a short row of dots, the lit one longer.
+/// Which page of several is shown: a short row of lamps, with the light in this page's.
 @MainActor
 final class StepDots: NSView {
     private var dots: [CALayer] = []
+    private let light = CALayer.plain()
     var current = 0 { didSet { if current != oldValue { place(moving: true) } } }
 
     static let height: CGFloat = 6
+    private static let apart: CGFloat = 14
 
     init(count: Int) {
-        super.init(frame: CGRect(x: 0, y: 0, width: CGFloat(count - 1) * 12 + 18, height: Self.height))
+        super.init(frame: CGRect(x: 0, y: 0, width: CGFloat(count - 1) * Self.apart + Self.height, height: Self.height))
         wantsLayer = true
-        for _ in 0..<count {
+        for index in 0..<count {
             let dot = CALayer.plain()
             dot.cornerRadius = Self.height / 2
+            dot.backgroundColor = Look.off.cg()
+            dot.frame = CGRect(x: CGFloat(index) * Self.apart, y: 0, width: Self.height, height: Self.height)
             layer?.addSublayer(dot)
             dots.append(dot)
         }
+        light.cornerRadius = Self.height / 2
+        light.bounds = CGRect(x: 0, y: 0, width: Self.height, height: Self.height)
+        layer?.addSublayer(light)
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.place(moving: false) }
         }
@@ -128,24 +135,17 @@ final class StepDots: NSView {
 
     override var isFlipped: Bool { true }
 
+    /// The light goes from lamp to lamp.
     private func place(moving: Bool) {
-        var x: CGFloat = 0
-        for (index, dot) in dots.enumerated() {
-            let wide: CGFloat = index == current ? 18 : 6
-            let frame = CGRect(x: x, y: 0, width: wide, height: Self.height)
-            let colour = index == current ? Look.accent.cg() : RGB.white.cg(0.16)
-            if moving, Motion.on {
-                dot.settle("position", to: NSValue(point: frame.center))
-                dot.settle("bounds", to: NSValue(rect: CGRect(origin: .zero, size: frame.size)))
-                dot.glide("backgroundColor", to: colour, over: Motion.smooth)
-            } else {
-                withoutAnimation {
-                    for key in ["settle.position", "settle.bounds", "glide.backgroundColor"] { dot.removeAnimation(forKey: key) }
-                    dot.frame = frame
-                    dot.backgroundColor = colour
-                }
+        let at = CGPoint(x: CGFloat(current) * Self.apart + Self.height / 2, y: Self.height / 2)
+        withoutAnimation { light.backgroundColor = Look.accent.cg() }
+        if moving, Motion.on {
+            light.settle("position", to: NSValue(point: at))
+        } else {
+            withoutAnimation {
+                light.removeAnimation(forKey: "settle.position")
+                light.position = at
             }
-            x += wide + 6
         }
     }
 }
@@ -170,26 +170,24 @@ final class ModelIntroRow: FlippedView {
     private let sizeWords: String
     /// The row with the lit button: the one to start with.
     private let prominent: Bool
-    let name = Make.label(size: 13.5, weight: .semibold, color: Look.text)
-    let badge = Make.label("RECOMMENDED", size: 9.5, weight: .semibold, color: Look.accent)
-    let about = Make.label(size: 12.5, color: Look.secondary)
+    let name = Make.label(size: 14, weight: .semibold, color: Look.text)
+    let badge = Make.label(size: 10, weight: .semibold, color: Look.tertiary)
+    let about = Make.label(size: 12, color: Look.secondary)
     let size = Make.label(size: 12, color: Look.tertiary)
-    let get: PillButton
-    let getQuietly = QuietButton("Download")
+    let get = QuietButton("Download")
     let use = QuietButton("Use")
     let stop = RoundButton(symbol: "xmark", help: "Stop the download")
     let bar = DotBar()
-    let percent = DotDisplayView(columns: 23, align: .right)
-    let ready = Make.label("In use", size: 12.5, weight: .medium, color: Look.accent)
+    let percent = DotDisplayView(columns: 23, pitch: 3, align: .right)
+    let ready = Make.label("In use", size: 13, color: Look.text)
     private let lamp = CALayer.plain()
-    private let rule = CALayer.plain()
-    var ruled = true { didSet { rule.isHidden = !ruled } }
+    private let rule = Make.rule()
     private(set) var state = State.absent(canFetch: true, problem: nil)
     var onGet: () -> Void = {}
     var onUse: () -> Void = {}
     var onStop: () -> Void = {}
 
-    static let height: CGFloat = 74
+    static let height: CGFloat = 55
 
     /// The one to start with, and what each is good at, in a few words.
     static let recommended = Engine.nano
@@ -240,33 +238,26 @@ final class ModelIntroRow: FlippedView {
         self.blurb = blurb
         self.sizeWords = sizeWords
         prominent = !tidies && model == Self.recommended
-        get = PillButton("Download")
         super.init(frame: .zero)
         wantsLayer = true
         name.stringValue = title
         badge.isHidden = !prominent && !tidies
-        if tidies {
-            badge.stringValue = "OPTIONAL"
-            badge.textColor = Look.tertiary.ns()
-        }
+        badge.attributedStringValue = Make.caps(tidies ? "Optional" : "Recommended", size: 10)
         size.stringValue = sizeWords
         size.alignment = .right
+        ready.alignment = .right
         percent.showsGrid = false
-        rule.backgroundColor = RGB.white.cg(0.06)
-        lamp.cornerRadius = 5
-        lamp.shadowRadius = 4
-        lamp.shadowOffset = .zero
+        lamp.cornerRadius = 4
         layer?.addSublayer(lamp)
         layer?.addSublayer(rule)
-        for view in [name, badge, about, size, get, getQuietly, use, stop, bar, percent, ready] as [NSView] {
+        for view in [name, badge, about, size, get, use, stop, bar, percent, ready] as [NSView] {
             view.wantsLayer = true
             addSubview(view)
         }
         get.action = { [weak self] in self?.onGet() }
-        getQuietly.action = { [weak self] in self?.onGet() }
         use.action = { [weak self] in self?.onUse() }
         stop.action = { [weak self] in self?.onStop() }
-        for view in [get, getQuietly, use, stop, bar, percent, ready] as [NSView] { view.isHidden = true }
+        for view in [get, use, stop, bar, percent, ready] as [NSView] { view.isHidden = true }
         NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -298,20 +289,18 @@ final class ModelIntroRow: FlippedView {
         switch next {
         case .absent(let canFetch, let wrong):
             problem = wrong
-            let button: NSView = prominent ? get : getQuietly
             get.title = wrong == nil ? "Download" : "Try Again"
-            getQuietly.title = get.title
-            getQuietly.isEnabled = canFetch
-            shown = [size, button]
+            get.isEnabled = canFetch
+            shown = [size, get]
         case .fetching(let share):
             bar.share = share
             percent.set(Self.percent(share), lit: Look.accent)
-            (lit, pulses) = (0.55, true)
+            (lit, pulses) = (0.45, true)
             shown = [bar, percent, stop]
         case .here(let inUse):
             ready.stringValue = inUse ? "In use" : "On this Mac"
-            ready.textColor = (inUse ? Look.accent : Look.secondary).ns()
-            lit = inUse ? 1 : 0.4
+            ready.textColor = (inUse ? Look.text : Look.secondary).ns()
+            lit = inUse ? 1 : 0
             shown = inUse ? [ready] : [ready, use]
         }
         about.stringValue = problem ?? blurb
@@ -325,21 +314,16 @@ final class ModelIntroRow: FlippedView {
             }
         }
         let swaps = moving && kind(was) != kind(next)
-        for view in [size, get, getQuietly, use, stop, bar, percent, ready] as [NSView] {
+        for view in [size, get, use, stop, bar, percent, ready] as [NSView] {
             let wanted = shown.contains(view)
             if swaps { Motion.fade(view, shown: wanted, over: Motion.smooth) } else if view.isHidden == wanted { view.isHidden = !wanted }
         }
         // The lamp: dark for a model that is not here, lit for the one in use, and breathing while one arrives.
-        let colour = lit > 0 ? Look.accent.cg(lit) : RGB.white.cg(0.12)
-        withoutAnimation { lamp.shadowColor = Look.accent.cg() }
+        let colour = lit > 0 ? Look.accent.cg(lit) : Look.off.cg()
         if moving {
             lamp.glide("backgroundColor", to: colour, over: Motion.smooth)
-            lamp.glide("shadowOpacity", to: Float(lit >= 1 ? 0.7 : 0), over: Motion.smooth)
         } else {
-            withoutAnimation {
-                lamp.backgroundColor = colour
-                lamp.shadowOpacity = lit >= 1 ? 0.7 : 0
-            }
+            withoutAnimation { lamp.backgroundColor = colour }
         }
         if pulses, Motion.on {
             if lamp.animation(forKey: "breathe") == nil {
@@ -366,19 +350,20 @@ final class ModelIntroRow: FlippedView {
         needsLayout = true
     }
 
+    /// Where a row's words begin, after its lamp.
+    static let left: CGFloat = 28
+
     override func layout() {
         super.layout()
-        let left: CGFloat = 44
-        let right = bounds.width - 18
-        let middle = bounds.height / 2
+        let left = Self.left
+        let right = bounds.width
+        let middle = (bounds.height - 1) / 2
         func centred(_ view: NSView, _ size: CGSize, right edge: CGFloat) -> CGFloat {
             view.frame = CGRect(x: edge - size.width, y: (middle - size.height / 2).rounded(), width: size.width, height: size.height)
             return view.frame.minX
         }
         // Not here: the size, and the button.
-        var x = centred(get, CGSize(width: get.fitting, height: PillButton.height), right: right)
-        _ = centred(getQuietly, CGSize(width: getQuietly.fitting, height: QuietButton.height), right: right)
-        if !prominent { x = getQuietly.frame.minX }
+        var x = centred(get, CGSize(width: get.fitting, height: QuietButton.height), right: right)
         _ = centred(size, CGSize(width: 70, height: 16), right: x - 12)
         // Arriving: the bar, how far, and the way to stop.
         x = centred(stop, CGSize(width: 20, height: 20), right: right)
@@ -397,12 +382,12 @@ final class ModelIntroRow: FlippedView {
         case .here: controls = ready.frame.minX
         }
         let wide = ceil(name.attributedStringValue.size().width) + 4
-        name.frame = CGRect(x: left, y: 17, width: wide, height: 18)
-        badge.frame = CGRect(x: left + wide + 6, y: 21, width: 100, height: 13)
-        about.frame = CGRect(x: left, y: 39, width: max(controls - left - 16, 80), height: 17)
+        name.frame = CGRect(x: left, y: 9, width: wide, height: 18)
+        badge.frame = CGRect(x: left + wide + 8, y: 12.5, width: 110, height: 13)
+        about.frame = CGRect(x: left, y: 29, width: max(controls - left - 16, 80), height: 16)
         withoutAnimation {
-            lamp.frame = CGRect(x: 20, y: 21, width: 10, height: 10)
-            rule.frame = CGRect(x: 18, y: bounds.height - 1, width: bounds.width - 36, height: 1)
+            lamp.frame = CGRect(x: 1, y: (middle - 4).rounded(), width: 8, height: 8)
+            rule.frame = CGRect(x: left, y: bounds.height - 1, width: max(bounds.width - left, 0), height: 1)
         }
     }
 }
@@ -426,10 +411,24 @@ final class WelcomePane: FlippedView {
     private let models = FlippedView()
     private let practice = FlippedView()
 
-    // What Dotspeak does, with the panel doing it.
-    private let glyph = GlyphView(Dots.wave, pitch: 5)
-    private let title = Make.label("Welcome to Dotspeak", size: 22, weight: .semibold, color: Look.text)
-    private let line = Make.label("Hold a key and speak. Your words are typed at the cursor, all on this Mac.", size: 13, color: Look.secondary)
+    /// Called when what the window's display should say has changed.
+    var onWord: () -> Void = {}
+
+    /// What the window's display says on each page. The app's own name comes first.
+    static func word(for step: Step) -> String {
+        switch step {
+        case .hello: return App.name
+        case .access: return "PERMISSIONS"
+        case .models: return "MODELS"
+        case .practice: return "TRY IT"
+        }
+    }
+
+    var word: String { Self.word(for: step) }
+
+    // What Dotspeak does, with the pill doing it.
+    private let title = Make.label("Hold a key and speak", size: 24, weight: .bold, color: Look.text)
+    private let line = Make.label("Your words are typed at the cursor, all on this Mac.", size: 14, color: Look.secondary)
     let demo = HudView(frame: CGRect(origin: .zero, size: HudView.pill))
     /// The words, where the pill was, once they are typed.
     let typed = Make.label(WelcomePane.sentence, size: 13.5, color: Look.label)
@@ -439,34 +438,32 @@ final class WelcomePane: FlippedView {
     private var ticks = 0
 
     // What macOS asks about.
-    private let accessTitle = Make.label("Let Dotspeak hear and type", size: 22, weight: .semibold, color: Look.text)
+    private let accessTitle = Make.label("Let Dotspeak hear and type", size: 20, weight: .bold, color: Look.text)
     private let accessLine = Make.label("macOS asks before an app may do either. Each button asks once.", size: 13, color: Look.secondary)
-    private let card = CardView()
+    private let accessRule = Make.rule()
     let microphone = PermissionRow(.microphone)
     let accessibility = PermissionRow(.accessibility)
     let globe = PermissionRow(.globe)
     private let promise = Make.label("Dotspeak watches that one key and nothing else you type, and keeps no sound.", size: 12, color: Look.tertiary)
 
     // Who writes the words down.
-    private let modelsTitle = Make.label("Choose who writes your words down", size: 22, weight: .semibold, color: Look.text)
+    private let modelsTitle = Make.label("Choose who writes your words down", size: 20, weight: .bold, color: Look.text)
     private let modelsLine = Make.label("A model is downloaded once and then runs on this Mac.", size: 13, color: Look.secondary)
-    private let modelCard = CardView()
+    private let modelsRule = Make.rule()
     let modelRows: [ModelIntroRow] = [ModelIntroRow(.nano), ModelIntroRow(.transcribe), ModelIntroRow(.parakeet)]
-    /// Under them, on a card of its own, the model that tidies what they write.
-    private let tidyCard = CardView()
+    /// Under them, the model that tidies what they write.
     let tidyRow = ModelIntroRow.tidier()
     private let modelsNote = Make.label("Or go on without one: macOS's own recognition needs no download. Settings has all of this too.", size: 12, color: Look.tertiary)
 
     // Trying it.
-    private let practiceTitle = Make.label("Try it", size: 22, weight: .semibold, color: Look.text)
-    private let practiceLine = Make.label(size: 13, color: Look.secondary)
+    private let practiceLine = Make.label(size: 15, color: Look.text)
     let box = FieldBox(placeholder: "Your words land here", lines: 3)
     let status = Make.label(size: 12, color: Look.tertiary)
     /// How many dictations had ended in words when the page was opened: one more, and it has been tried.
     private var writtenBefore = 0
     var tried: Bool { Dictation.shared.written > writtenBefore }
 
-    let start = PillButton("Continue")
+    let start = LitButton("Continue")
     let back = QuietButton("Back")
     let dots = StepDots(count: Step.allCases.count)
     var onDone: () -> Void = {}
@@ -477,15 +474,14 @@ final class WelcomePane: FlippedView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        for label in [title, line, typed, caption, accessTitle, accessLine, promise, modelsTitle, modelsLine, modelsNote, practiceTitle, practiceLine, status] { label.alignment = .center }
-        for view in [practiceTitle, practiceLine, box, status] as [NSView] { practice.addSubview(view) }
+        for label in [title, line, typed, caption, accessTitle, accessLine, promise, modelsTitle, modelsLine, modelsNote, practiceLine, status] { label.alignment = .center }
+        for view in [practiceLine, box, status] as [NSView] { practice.addSubview(view) }
         demo.isPill = true
         typed.isHidden = true
-        for view in [glyph, title, line, demo, typed, caption] as [NSView] { hello.addSubview(view) }
-        for row in rows { card.addSubview(row) }
-        for view in [accessTitle, accessLine, card, promise] as [NSView] { access.addSubview(view) }
+        for view in [title, line, demo, typed, caption] as [NSView] { hello.addSubview(view) }
+        for view in [accessTitle, accessLine, promise] + rows as [NSView] { access.addSubview(view) }
         for row in modelRows {
-            modelCard.addSubview(row)
+            models.addSubview(row)
             row.onGet = { [weak self] in self?.take(row.model) }
             row.onUse = { [weak self] in self?.take(row.model) }
             row.onStop = { [weak self] in
@@ -493,22 +489,21 @@ final class WelcomePane: FlippedView {
                 self?.refreshModels()
             }
         }
-        modelRows.last?.ruled = false
-        tidyCard.addSubview(tidyRow)
-        tidyRow.ruled = false
         tidyRow.onGet = { [weak self] in self?.takeTidier() }
         tidyRow.onUse = { [weak self] in self?.useTidier() }
         tidyRow.onStop = { [weak self] in
             Models.shared.stop(.cleanup)
             self?.refreshModels()
         }
-        for view in [modelsTitle, modelsLine, modelCard, tidyCard, modelsNote] as [NSView] { models.addSubview(view) }
+        for view in [modelsTitle, modelsLine, tidyRow, modelsNote] as [NSView] { models.addSubview(view) }
         for page in pages {
             page.wantsLayer = true
             for view in page.subviews { view.wantsLayer = true }
             addSubview(page)
         }
         back.wantsLayer = true
+        access.layer?.addSublayer(accessRule)
+        models.layer?.addSublayer(modelsRule)
         for view in [start, back, dots] as [NSView] { addSubview(view) }
         start.action = { [weak self] in self?.forward() }
         back.action = { [weak self] in
@@ -549,6 +544,7 @@ final class WelcomePane: FlippedView {
         step = next
         show(next, from: before, moving: moving)
         refresh()
+        onWord()
     }
 
     private func show(_ next: Step, from before: Step? = nil, moving: Bool) {
@@ -582,10 +578,8 @@ final class WelcomePane: FlippedView {
         layoutSubtreeIfNeeded()
         var delay = 0.06
         for view in arriving(on: next) {
-            // What sits on a card comes with the card, and a little further on its own.
-            let inCard = view.superview is CardView
-            Motion.enter(view, from: 0, aside: (inCard ? 18 : 36) * way, over: 0.34, after: delay)
-            delay += 0.045
+            Motion.enter(view, from: 0, aside: 36 * way, over: 0.34, after: delay)
+            delay += 0.04
         }
         tend()
         aim()
@@ -594,10 +588,10 @@ final class WelcomePane: FlippedView {
     /// The parts of a page in the order they arrive.
     private func arriving(on step: Step) -> [NSView] {
         switch step {
-        case .hello: return [glyph, title, line, typed.isHidden ? demo : typed, caption]
-        case .access: return [accessTitle, accessLine, card] + shownRows + [promise]
-        case .models: return [modelsTitle, modelsLine, modelCard] + modelRows + [tidyCard, tidyRow, modelsNote]
-        case .practice: return [practiceTitle, practiceLine, box, status]
+        case .hello: return [title, line, typed.isHidden ? demo : typed, caption]
+        case .access: return [accessTitle, accessLine] + shownRows + [promise]
+        case .models: return [modelsTitle, modelsLine] + modelRows + [tidyRow, modelsNote]
+        case .practice: return [practiceLine, box, status]
         }
     }
 
@@ -702,7 +696,7 @@ final class WelcomePane: FlippedView {
         demo.show(state: now.state, heard: "", note: "", message: nil, elapsed: now.elapsed, key: "fn", live: false)
         // A voice that rises and falls like speech, and is quiet before the first word.
         if now.state == .listening {
-            demo.small.push(now.elapsed < 0.4 || now.elapsed > 4 ? 0.04 : Demo.voice[ticks % Demo.voice.count])
+            demo.small.hear([now.elapsed < 0.4 || now.elapsed > 4 ? 0.04 : Demo.voice[ticks % Demo.voice.count]], each: 1.0 / 18)
         }
     }
 
@@ -747,8 +741,6 @@ final class WelcomePane: FlippedView {
         globe.set(name: "The 🌐 key", need: "For fn", needed: false, why: "macOS uses this key too. Set “Press 🌐 key to” to “Do Nothing”, or pick another key in Settings.")
         practiceLine.stringValue = "Hold \(Hud.keyWords) and say a few words. Let go, and they are typed here."
         follow()
-        let shown = shownRows
-        for row in rows { row.ruled = row !== shown.last }
         refreshModels()
         needsLayout = true
     }
@@ -757,72 +749,70 @@ final class WelcomePane: FlippedView {
         super.layout()
         let middle = bounds.width / 2
         let width = min(bounds.width - 64, 600)
+        let left = (middle - width / 2).rounded()
+        // The window's display is above every page.
+        let head = Page.head
         // The foot is the same on every page: the way on, the way back, and which page this is.
-        let foot = bounds.height - 96
-        let backWide = back.isHidden ? 0 : back.fitting + 10
-        let pair = backWide + start.fitting
+        let foot = bounds.height - 92
+        let backWide = back.isHidden ? 0 : back.fitting + 8
+        let startWide = max(start.fitting, 96)
+        let pair = backWide + startWide
         back.frame = CGRect(x: (middle - pair / 2).rounded(), y: foot, width: back.fitting, height: QuietButton.height)
-        start.frame = CGRect(x: (middle - pair / 2 + backWide).rounded(), y: foot, width: start.fitting, height: PillButton.height)
-        dots.frame = CGRect(x: (middle - dots.frame.width / 2).rounded(), y: foot + PillButton.height + 22, width: dots.frame.width, height: StepDots.height)
-        for page in pages { page.frame = CGRect(x: 0, y: 0, width: bounds.width, height: foot - 16) }
-        let room = foot - 16
+        start.frame = CGRect(x: (middle - pair / 2 + backWide).rounded(), y: foot, width: startWide, height: LitButton.height)
+        dots.frame = CGRect(x: (middle - dots.frame.width / 2).rounded(), y: foot + LitButton.height + 24, width: dots.frame.width, height: StepDots.height)
+        let room = foot - 20 - head
+        for page in pages { page.frame = CGRect(x: 0, y: head, width: bounds.width, height: room) }
 
         // What Dotspeak does.
-        var tall = glyph.frame.height + 20 + 28 + 8 + 18 + 36 + HudView.tall + 14 + 16
-        var y = max(((room - tall) / 2).rounded(), 24)
-        glyph.frame = CGRect(x: (middle - glyph.frame.width / 2).rounded(), y: y, width: glyph.frame.width, height: glyph.frame.height)
-        y += glyph.frame.height + 20
-        title.frame = CGRect(x: 0, y: y, width: bounds.width, height: 28)
-        y += 28 + 8
-        line.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 18)
-        y += 18 + 36
+        var tall: CGFloat = 30 + 10 + 20 + 34 + HudView.tall + 12 + 16
+        var y = max(((room - tall) / 2).rounded(), 20)
+        title.frame = CGRect(x: 0, y: y, width: bounds.width, height: 30)
+        y += 30 + 10
+        line.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 20)
+        y += 20 + 34
         demo.frame = CGRect(x: (middle - HudView.pill.width / 2).rounded(), y: y + ((HudView.tall - HudView.pill.height) / 2).rounded(), width: HudView.pill.width, height: HudView.pill.height)
         typed.frame = CGRect(x: 16, y: y + ((HudView.tall - 18) / 2).rounded(), width: bounds.width - 32, height: 18)
-        y += HudView.tall + 14
+        y += HudView.tall + 12
         caption.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
 
         // What macOS asks about.
         let shown = shownRows
-        let cardTall = PermissionRow.height * CGFloat(shown.count)
-        tall = 28 + 8 + 18 + 24 + cardTall + 16 + 16
-        y = max(((room - tall) / 2).rounded(), 24)
-        accessTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 28)
-        y += 28 + 8
+        let listTall = PermissionRow.height * CGFloat(shown.count)
+        tall = 26 + 8 + 18 + 22 + listTall + 16 + 16
+        y = max(((room - tall) / 2).rounded(), 20)
+        accessTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 26)
+        y += 26 + 8
         accessLine.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 18)
-        y += 18 + 24
-        card.frame = CGRect(x: (middle - width / 2).rounded(), y: y, width: width, height: cardTall)
+        y += 18 + 22
+        withoutAnimation { accessRule.frame = CGRect(x: left, y: y - 1, width: width, height: 1) }
         for (index, row) in shown.enumerated() {
-            row.frame = CGRect(x: 0, y: CGFloat(index) * PermissionRow.height, width: width, height: PermissionRow.height)
+            row.frame = CGRect(x: left, y: y + CGFloat(index) * PermissionRow.height, width: width, height: PermissionRow.height)
         }
-        y += cardTall + 16
+        y += listTall + 16
         promise.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
 
-        // Who writes the words down.
-        let modelsTall = ModelIntroRow.height * CGFloat(modelRows.count)
-        tall = 28 + 8 + 18 + 24 + modelsTall + 12 + ModelIntroRow.height + 16 + 16
-        y = max(((room - tall) / 2).rounded(), 24)
-        modelsTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 28)
-        y += 28 + 8
+        // Who writes the words down, and under them the one that tidies.
+        let list = modelRows + [tidyRow]
+        let modelsTall = ModelIntroRow.height * CGFloat(list.count)
+        tall = 26 + 8 + 18 + 22 + modelsTall + 16 + 16
+        y = max(((room - tall) / 2).rounded(), 16)
+        modelsTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 26)
+        y += 26 + 8
         modelsLine.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 18)
-        y += 18 + 24
-        modelCard.frame = CGRect(x: (middle - width / 2).rounded(), y: y, width: width, height: modelsTall)
-        for (index, row) in modelRows.enumerated() {
-            row.frame = CGRect(x: 0, y: CGFloat(index) * ModelIntroRow.height, width: width, height: ModelIntroRow.height)
+        y += 18 + 22
+        withoutAnimation { modelsRule.frame = CGRect(x: left, y: y - 1, width: width, height: 1) }
+        for (index, row) in list.enumerated() {
+            row.frame = CGRect(x: left, y: y + CGFloat(index) * ModelIntroRow.height, width: width, height: ModelIntroRow.height)
         }
-        y += modelsTall + 12
-        tidyCard.frame = CGRect(x: (middle - width / 2).rounded(), y: y, width: width, height: ModelIntroRow.height)
-        tidyRow.frame = CGRect(x: 0, y: 0, width: width, height: ModelIntroRow.height)
-        y += ModelIntroRow.height + 16
+        y += modelsTall + 16
         modelsNote.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)
 
         // Trying it.
         let boxWide = min(width, 440)
-        tall = 28 + 8 + 18 + 24 + 76 + 14 + 16
-        y = max(((room - tall) / 2).rounded(), 24)
-        practiceTitle.frame = CGRect(x: 0, y: y, width: bounds.width, height: 28)
-        y += 28 + 8
-        practiceLine.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 18)
-        y += 18 + 24
+        tall = 22 + 24 + 76 + 14 + 16
+        y = max(((room - tall) / 2).rounded(), 20)
+        practiceLine.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 22)
+        y += 22 + 24
         box.frame = CGRect(x: (middle - boxWide / 2).rounded(), y: y, width: boxWide, height: 76)
         y += 76 + 14
         status.frame = CGRect(x: 16, y: y, width: bounds.width - 32, height: 16)

@@ -15,15 +15,13 @@ final class AboutWindow: NSObject {
 
     /// One piece of other people's work: its name, and whose it is and on what terms.
     final class CreditRow: FlippedView {
-        let name = Make.label(size: 12.5, weight: .medium, color: Look.label)
-        let by = Make.label(size: 11.5, color: Look.secondary)
-        private let rule = CALayer.plain()
+        let name = Make.label(size: 14, color: Look.text)
+        let by = Make.label(size: 12, color: Look.tertiary)
+        private let rule = Make.rule()
 
-        init(_ credit: App.Credit, ruled: Bool) {
+        init(_ credit: App.Credit) {
             super.init(frame: .zero)
             wantsLayer = true
-            rule.backgroundColor = RGB.white.cg(0.06)
-            rule.isHidden = !ruled
             layer?.addSublayer(rule)
             name.stringValue = credit.name
             by.stringValue = credit.by
@@ -38,31 +36,32 @@ final class AboutWindow: NSObject {
 
         /// How tall the row is at a width: whose work it is may take two lines.
         func height(at width: CGFloat) -> CGFloat {
-            35 + ceil(by.sizeThatFits(CGSize(width: width - Look.inset * 2, height: 100)).height)
+            41 + ceil(by.sizeThatFits(CGSize(width: width, height: 100)).height)
         }
 
         override func layout() {
             super.layout()
-            withoutAnimation { rule.frame = CGRect(x: Look.inset, y: 0, width: bounds.width - Look.inset * 2, height: 1) }
-            name.frame = CGRect(x: Look.inset, y: 9, width: bounds.width - Look.inset * 2, height: 17)
-            by.frame = CGRect(x: Look.inset, y: 27, width: bounds.width - Look.inset * 2, height: bounds.height - 35)
+            withoutAnimation { rule.frame = CGRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1) }
+            name.frame = CGRect(x: 0, y: 10, width: bounds.width, height: 18)
+            by.frame = CGRect(x: 0, y: 30, width: bounds.width, height: bounds.height - 41)
         }
     }
 
     private let panel: Panel
     let root = FlippedView()
-    private let icon = NSImageView()
-    let name = DotDisplayView(columns: 47, pitch: 3, align: .left)
-    let version = Make.label(size: 12, color: Look.secondary)
-    let what = Make.label("Hold a key, speak, and the words are typed where the cursor is.", size: 13, color: Look.label)
+    /// The window's display: the app's name, and which version this is.
+    let board = Board(pitch: 4, rows: 11)
+    let version = Make.label(size: 12, color: Look.tertiary)
+    let what = Make.label("Hold a key, speak, and the words are typed where the cursor is.", size: 14, color: Look.text)
     let promise = Make.label("Free and open source. What you say is written down on this Mac, and stays on it.", size: 12, color: Look.secondary)
     let site = QuietButton("Website", symbol: "globe")
     let source = QuietButton("Source Code", symbol: "chevron.left.forwardslash.chevron.right")
     let updates = QuietButton("Check for Updates", symbol: "arrow.down.circle")
-    let heading = Make.label("BUILT ON", size: 10, weight: .semibold, color: Look.tertiary)
-    private let card = FlippedView()
+    let heading = Make.heading("Built on")
+    private let list = FlippedView()
     private(set) var rows: [CreditRow] = []
-    let licence = Make.label(size: 11.5, color: Look.tertiary)
+    private let foot = Make.rule()
+    let licence = Make.label(size: 12, color: Look.tertiary)
 
     private override init() {
         panel = Panel(contentRect: CGRect(x: 0, y: 0, width: Self.width, height: 480), styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: true)
@@ -81,28 +80,22 @@ final class AboutWindow: NSObject {
         panel.onCancel = { [weak self] in self?.close() }
         root.wantsLayer = true
         root.layer?.backgroundColor = Look.card.cg()
-        icon.image = NSApp.applicationIconImage
-        icon.imageScaling = .scaleProportionallyUpOrDown
-        name.showsGrid = false
-        name.set(App.name.uppercased(), lit: Look.accent)
+        root.layer?.addSublayer(foot)
+        board.inset = 11
+        board.set(App.name.uppercased(), side: App.version)
         version.stringValue = Self.versionWords
+        version.alignment = .right
         for label in [what, promise] {
             label.lineBreakMode = .byWordWrapping
             label.maximumNumberOfLines = 2
         }
-        card.wantsLayer = true
-        card.layer?.backgroundColor = Look.well.cg()
-        card.layer?.cornerRadius = 12
-        rows = App.credited.enumerated().map { CreditRow($1, ruled: $0 > 0) }
-        rows.forEach { card.addSubview($0) }
+        rows = App.credited.map { CreditRow($0) }
+        rows.forEach { list.addSubview($0) }
         licence.stringValue = "MIT licence. Made by ysrdevs."
         site.action = { NSWorkspace.shared.open(App.website) }
         source.action = { NSWorkspace.shared.open(App.sourcePage) }
         updates.action = { Updates.check(byHand: true) }
-        for view in [icon, name, version, what, promise, site, source, updates, heading, card, licence] as [NSView] { root.addSubview(view) }
-        NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.name.set(App.name.uppercased(), lit: Look.accent) }
-        }
+        for view in [board, version, what, promise, site, source, updates, heading, list, licence] as [NSView] { root.addSubview(view) }
         layOut()
     }
 
@@ -128,36 +121,36 @@ final class AboutWindow: NSObject {
     func close() { panel.orderOut(nil) }
 
     private func layOut() {
-        let inset: CGFloat = 24, width = Self.width - inset * 2
-        icon.frame = CGRect(x: inset - 4, y: 40, width: 68, height: 68)
-        let beside = icon.frame.maxX + 14
-        name.frame.origin = CGPoint(x: beside, y: 54)
-        version.frame = CGRect(x: beside, y: name.frame.maxY + 10, width: Self.width - beside - inset, height: 16)
-        var y = icon.frame.maxY + 20
+        let inset: CGFloat = 22, width = Self.width - inset * 2
+        board.frame = CGRect(x: 0, y: 0, width: Self.width, height: board.tall)
+        var y = board.tall + 20
         for label in [what, promise] {
             let height = ceil(label.sizeThatFits(CGSize(width: width, height: 200)).height)
             label.frame = CGRect(x: inset, y: y, width: width, height: height)
             y += height + 6
         }
-        y += 10
+        y += 12
         var x = inset
         for button in [site, source, updates] {
             button.frame = CGRect(x: x, y: y, width: button.fitting, height: QuietButton.height)
             x += button.fitting + 8
         }
-        y += QuietButton.height + 24
-        heading.frame = CGRect(x: inset, y: y, width: width, height: 13)
-        y += 21
+        y += QuietButton.height + 28
+        heading.frame = CGRect(x: inset, y: y, width: width, height: 14)
+        y += 14 + 4
         var down: CGFloat = 0
         for row in rows {
             let height = row.height(at: width)
             row.frame = CGRect(x: 0, y: down, width: width, height: height)
             down += height
         }
-        card.frame = CGRect(x: inset, y: y, width: width, height: down)
-        y = card.frame.maxY + 16
-        licence.frame = CGRect(x: inset, y: y, width: width, height: 16)
-        y += 16 + inset
+        list.frame = CGRect(x: inset, y: y, width: width, height: down)
+        y = list.frame.maxY + 20
+        withoutAnimation { foot.frame = CGRect(x: 0, y: y, width: Self.width, height: 1) }
+        y += 1 + 14
+        licence.frame = CGRect(x: inset, y: y, width: width * 0.6, height: 16)
+        version.frame = CGRect(x: inset + width * 0.6, y: y, width: width * 0.4, height: 16)
+        y += 16 + 14
         panel.setContentSize(CGSize(width: Self.width, height: y))
         root.frame = CGRect(x: 0, y: 0, width: Self.width, height: y)
     }

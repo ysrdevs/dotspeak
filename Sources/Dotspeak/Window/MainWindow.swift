@@ -25,41 +25,32 @@ class HoverView: FlippedView {
     override func mouseExited(with event: NSEvent) { hovering = false }
 }
 
-/// One place to go in the side bar.
+/// One place to go in the side bar: a lamp, its name, and how much is in it.
 final class NavRow: HoverView {
     let pane: RootView.Pane
     let title: String
-    private let symbol: String
-    private let glyph = CALayer.plain()
+    private let lamp = CALayer.plain()
     private let name: NSTextField
-    let count = Make.label(size: 11.5, color: Look.tertiary)
+    let count = Make.label(size: 12, color: Look.tertiary)
     var onClick: () -> Void = {}
-    var selected = false {
-        didSet {
-            guard selected != oldValue else { return }
-            if Motion.on {
-                let fade = CATransition()
-                fade.type = .fade
-                fade.duration = Motion.quick
-                glyph.add(fade, forKey: "swap")
-            }
-            redraw()
-        }
-    }
+    var selected = false { didSet { if selected != oldValue { redraw() } } }
 
-    static let height: CGFloat = 32
+    static let height: CGFloat = 30
+    /// Where the lamp's middle is, from the row's left.
+    static let lampX: CGFloat = 15
 
-    init(_ pane: RootView.Pane, title: String, symbol: String) {
+    init(_ pane: RootView.Pane, title: String) {
         self.pane = pane
         self.title = title
-        self.symbol = symbol
-        name = Make.label(title, size: 13, weight: .medium, color: Look.label)
+        name = Make.label(title, size: 13, weight: .medium, color: Look.secondary)
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = 8
-        glyph.contentsGravity = .center
-        layer?.addSublayer(glyph)
+        layer?.cornerRadius = 7
+        lamp.cornerRadius = 3
+        lamp.backgroundColor = Look.off.cg()
+        layer?.addSublayer(lamp)
         count.alignment = .right
+        count.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         addSubview(name)
         addSubview(count)
         setAccessibilityRole(.button)
@@ -80,58 +71,63 @@ final class NavRow: HoverView {
 
     override func layout() {
         super.layout()
-        withoutAnimation { glyph.frame = CGRect(x: 8, y: 0, width: 22, height: bounds.height) }
-        name.frame = CGRect(x: 36, y: 7, width: bounds.width - 36 - 52, height: 17)
-        count.frame = CGRect(x: bounds.width - 54, y: 8, width: 44, height: 15)
-        redraw()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        redraw()
+        withoutAnimation { lamp.frame = CGRect(x: Self.lampX - 3, y: bounds.height / 2 - 3, width: 6, height: 6) }
+        name.frame = CGRect(x: 30, y: 6.5, width: bounds.width - 30 - 38, height: 17)
+        count.frame = CGRect(x: bounds.width - 40, y: 7.5, width: 30, height: 15)
     }
 
     func redraw() {
-        // The one that is chosen is marked by the side bar, with a patch that travels from row to row.
-        layer?.glide("backgroundColor", to: Look.button.cg(hovering && !selected ? 0.5 : 0))
-        withoutAnimation {
-            glyph.contentsScale = dotScale
-            glyph.contents = NSImage.symbol(symbol, pointSize: 12, weight: .medium, color: (selected ? Look.accent : Look.secondary).ns(), scale: dotScale)
-        }
+        // The one that is chosen is marked by the side bar, with a light that travels from lamp to lamp.
+        layer?.glide("backgroundColor", to: Look.button.cg(hovering && !selected ? 0.9 : 0))
+        name.font = Look.font(13, selected ? .semibold : .medium)
+        name.textColor = (selected || hovering ? Look.text : Look.secondary).ns()
     }
 }
 
-/// The side of the window: where to go. Settings is at its foot.
+/// The side of the window: the app's name in dots, and where to go. Settings is at its foot.
 @MainActor
 final class Sidebar: FlippedView {
-    static let width: CGFloat = 224
-    static let top: CGFloat = 52
+    static let width: CGFloat = 184
+    static let top: CGFloat = 94
 
     let rows: [NavRow] = [
-        NavRow(.history, title: "Home", symbol: "house"),
-        NavRow(.recordings, title: "Recordings", symbol: "waveform"),
-        NavRow(.dictionary, title: "Dictionary", symbol: "character.book.closed"),
-        NavRow(.snippets, title: "Snippets", symbol: "text.quote"),
-        NavRow(.settings, title: "Settings", symbol: "gearshape"),
+        NavRow(.history, title: "Home"),
+        NavRow(.recordings, title: "Recordings"),
+        NavRow(.dictionary, title: "Dictionary"),
+        NavRow(.snippets, title: "Snippets"),
+        NavRow(.settings, title: "Settings"),
     ]
     let setup = QuietButton("Finish Setup")
     var onChoose: (RootView.Pane) -> Void = { _ in }
-    /// The patch behind the row that is chosen.
+    private let mark = DotDisplayLayer()
+    /// The light in the lamp of the row that is chosen. It is above the rows, whose lamps it goes into.
     private let chosen = CALayer.plain()
+    private final class Above: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override var isFlipped: Bool { true }
+    }
+    private let above = Above()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.backgroundColor = Look.well.cg()
-        chosen.backgroundColor = Look.button.cg()
-        chosen.cornerRadius = 8
-        chosen.zPosition = -1
+        layer?.backgroundColor = Look.rail.cg()
+        mark.unlit = nil
+        mark.align = .left
+        mark.lit = Look.secondary
+        mark.columns = DotFont.columns(App.name)
+        mark.set(App.name)
+        layer?.addSublayer(mark)
+        chosen.cornerRadius = 3
+        chosen.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
         chosen.opacity = 0
-        layer?.addSublayer(chosen)
         for row in rows {
             row.onClick = { [weak self] in self?.onChoose(row.pane) }
             addSubview(row)
         }
+        above.wantsLayer = true
+        above.layer?.addSublayer(chosen)
+        addSubview(above)
         setup.action = { [weak self] in self?.onChoose(.welcome) }
         addSubview(setup)
         for name in [History.changed, Recordings.changed, .entriesChanged, .shortcutsChanged, .trustChanged, .lookChanged] {
@@ -171,22 +167,21 @@ final class Sidebar: FlippedView {
         }
     }
 
-    /// Puts the patch behind the chosen row: by travelling there when it was behind another, and at once otherwise.
+    /// Puts the light in the chosen row's lamp: by travelling there when it was in another, and at once otherwise.
     private func mark(moving: Bool) {
+        withoutAnimation { chosen.backgroundColor = Look.accent.cg() }
         guard let row = rows.first(where: { $0.pane == selected }), row.frame.width > 0 else {
             chosen.glide("opacity", to: Float(0))
             return
         }
-        let place = row.frame
+        let place = CGPoint(x: row.frame.minX + NavRow.lampX, y: row.frame.midY)
         if moving, chosen.opacity > 0, Motion.on {
-            chosen.settle("position", to: NSValue(point: place.center), stiffness: 560, damping: 36)
-            chosen.settle("bounds", to: NSValue(rect: CGRect(origin: .zero, size: place.size)))
-        } else if chosen.frame != place {
+            chosen.settle("position", to: NSValue(point: place), stiffness: 560, damping: 36)
+        } else if chosen.position != place {
             // Only when it is not there already: laying the side bar out again must not stop it on its way.
             withoutAnimation {
                 chosen.removeAnimation(forKey: "settle.position")
-                chosen.removeAnimation(forKey: "settle.bounds")
-                chosen.frame = place
+                chosen.position = place
             }
         }
         chosen.glide("opacity", to: Float(1))
@@ -207,7 +202,6 @@ final class Sidebar: FlippedView {
             // Told of every step of a recording being written: only a count that changed is drawn again.
             guard row.count.stringValue != words else { continue }
             row.count.stringValue = words
-            row.redraw()
         }
         setup.isHidden = !Setup.missing
         needsLayout = true
@@ -215,19 +209,31 @@ final class Sidebar: FlippedView {
 
     override func layout() {
         super.layout()
+        let scale = dotScale
+        withoutAnimation {
+            mark.contentsScale = scale
+            mark.pitch = Look.fine(scale)
+            mark.frame = CGRect(origin: CGPoint(x: 24, y: 54), size: mark.size)
+        }
         // Settings is at the foot, and the rest at the top.
         var index = 0
         for row in rows where row.pane != .settings {
-            row.frame = CGRect(x: 10, y: Self.top + CGFloat(index) * (NavRow.height + 2), width: bounds.width - 20, height: NavRow.height)
+            row.frame = CGRect(x: 12, y: Self.top + CGFloat(index) * (NavRow.height + 4), width: bounds.width - 24, height: NavRow.height)
             index += 1
         }
-        var y = bounds.height - 12 - NavRow.height
-        rows.first { $0.pane == .settings }?.frame = CGRect(x: 10, y: y, width: bounds.width - 20, height: NavRow.height)
+        above.frame = bounds
+        var y = bounds.height - 14 - NavRow.height
+        rows.first { $0.pane == .settings }?.frame = CGRect(x: 12, y: y, width: bounds.width - 24, height: NavRow.height)
         mark(moving: false)
         if !setup.isHidden {
-            y -= 12 + QuietButton.height
-            setup.frame = CGRect(x: 18, y: y, width: setup.fitting, height: QuietButton.height)
+            y -= 10 + QuietButton.height
+            setup.frame = CGRect(x: 20, y: y, width: setup.fitting, height: QuietButton.height)
         }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
     }
 }
 
@@ -239,6 +245,8 @@ final class RootView: FlippedView {
     }
 
     let sidebar = Sidebar()
+    /// The window's one display, above whichever page is in front.
+    let board = Board()
     let history = HistoryPane()
     let recordings = RecordingsPane()
     let dictionary = EntryPane(.terms)
@@ -249,13 +257,18 @@ final class RootView: FlippedView {
     /// Lit round the window while a recording is held over it.
     private let dropEdge = CALayer.plain()
     private(set) var pane: Pane = .history
+    /// True while a recording is held over the window.
+    private var holding = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = Look.card.cg()
-        for view in [sidebar, history, recordings, dictionary, snippets, settings, welcome] as [NSView] { addSubview(view) }
-        edge.backgroundColor = RGB.white.cg(0.06)
+        for view in [sidebar, history, recordings, dictionary, snippets, settings, welcome, board] as [NSView] { addSubview(view) }
+        board.follows = true
+        for page in [history, recordings, dictionary, snippets, settings] as [Page] { page.onWord = { [weak self] in self?.caption() } }
+        welcome.onWord = { [weak self] in self?.caption() }
+        edge.backgroundColor = Look.line.cg()
         layer?.addSublayer(edge)
         dropEdge.borderWidth = 2
         dropEdge.cornerRadius = 12
@@ -324,6 +337,21 @@ final class RootView: FlippedView {
         if !snippets.isHidden { snippets.refresh() }
         if !settings.isHidden { settings.refresh() }
         if !welcome.isHidden { welcome.refresh() }
+        caption()
+        board.follow()
+    }
+
+    /// Makes the display say what the page in front has to say.
+    func caption() {
+        if pane == .welcome {
+            board.centred = true
+            board.waves = false
+            board.set(welcome.word)
+        } else if let page = view(for: pane) as? Page {
+            board.centred = false
+            board.waves = page.waves && !holding
+            board.set(holding ? "LET GO" : page.word, side: holding ? "" : page.side)
+        }
     }
 
     override func layout() {
@@ -332,6 +360,8 @@ final class RootView: FlippedView {
         let rest = CGRect(x: Sidebar.width, y: 0, width: bounds.width - Sidebar.width, height: bounds.height)
         for view in [history, recordings, dictionary, snippets, settings] as [NSView] { view.frame = rest }
         welcome.frame = bounds
+        // The introduction's display is as wide as the window.
+        board.frame = pane == .welcome ? CGRect(x: 0, y: 0, width: bounds.width, height: board.tall) : CGRect(x: rest.minX, y: 0, width: rest.width, height: board.tall)
         withoutAnimation {
             edge.frame = CGRect(x: Sidebar.width - 1, y: 0, width: 1, height: bounds.height)
             edge.zPosition = 10
@@ -360,7 +390,8 @@ final class RootView: FlippedView {
     private func held(_ on: Bool) {
         dropEdge.borderColor = Look.accent.cg(0.9)
         dropEdge.glide("opacity", to: Float(on ? 1 : 0))
-        recordings.card.lit = on
+        holding = on
+        caption()
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {

@@ -254,6 +254,9 @@ enum EngineSelfTest {
             while Scribes.shared.loaded != nil, Date().timeIntervalSince(leaving) < 10 { try? await Task.sleep(nanoseconds: 20_000_000) }
             check(Rest.resting && Scribes.shared.loaded == nil, "\(name): nothing dictated for a while, it leaves memory")
             Rest.pace = nil
+            // Whoever dictates has just touched the Mac, though nobody may have while these checks ran.
+            let touched = Rest.untouched
+            Rest.untouched = { 0 }
             Listener.real = true
             Listener.showsWords = false
             let woken = Listener()
@@ -276,6 +279,7 @@ enum EngineSelfTest {
             Listener.real = false
             Listener.showsWords = true
             check(whole2 == atOnce && !Rest.resting && Scribes.shared.loaded == engine, "\(name): a dictation begun the moment the key goes down is written whole, from its first word")
+            Rest.untouched = touched
 
             if engine.wantsWordFiles, Models.shared.canFetchWordFiles {
                 // What times its words is fetched apart from it, and only when asked for.

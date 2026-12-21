@@ -15,14 +15,26 @@ struct VoiceTrack {
 
     /// Columns a second.
     static let pace = 26.0
+    var pace = VoiceTrack.pace
     /// How hard the newest column is pulled up, and down.
     static let rise = 32.0
     static let fall = 7.0
     /// With more than this many seconds still to show, the meter is behind the voice: the oldest goes unseen.
     static let behind = 0.3
 
-    init(columns: Int) {
+    init(columns: Int, pace: Double = VoiceTrack.pace) {
         levels = [Float](repeating: 0, count: max(columns, 1))
+        self.pace = pace
+    }
+
+    /// The voice as it is drawn: each column part of the way to the next one, as far as the time since the
+    /// last move says, so the voice flows along instead of stepping a column at a time.
+    var flowing: [Float] {
+        guard carried > 0 else { return levels }
+        let part = Float(min(carried, 1))
+        return levels.indices.map { index in
+            index + 1 < levels.count ? levels[index] + (levels[index + 1] - levels[index]) * part : levels[index]
+        }
     }
 
     /// More of the voice: `heard` in order, each level lasting `each` seconds.
@@ -46,7 +58,7 @@ struct VoiceTrack {
         }
         let pull = target > level ? Self.rise : Self.fall
         level += (target - level) * Float(1 - exp(-pull * time))
-        carried += time * Self.pace
+        carried += time * pace
         while carried >= 1 {
             levels.removeFirst()
             levels.append(level)
@@ -60,6 +72,7 @@ struct VoiceTrack {
         waiting = []
         target = heard
         level = heard
+        carried = 0
         levels.removeFirst()
         levels.append(heard)
     }
@@ -111,6 +124,8 @@ final class DotBars: CALayer {
     private var shown: [CGFloat] = []
     private var drawnScale: CGFloat = 0
     var colour = RGB.white { didSet { if colour != oldValue { paint() } } }
+    /// Which dots there are, by column and row. Nil is all of them. Set before it is first drawn.
+    var holds: ((Int, Int) -> Bool)?
 
     init(columns: Int, rows: Int, pitch: CGFloat, fades: Bool = false) {
         self.columns = max(columns, 1)
@@ -156,14 +171,14 @@ final class DotBars: CALayer {
         guard scale != drawnScale else { return }
         drawnScale = scale
         let diameter = Dots.diameter(pitch: pitch, scale: scale)
-        let offset = (pitch - diameter) / 2
+        let offset = Dots.inset(pitch: pitch, diameter: diameter, scale: scale)
         withoutAnimation {
             grid.contentsScale = scale
             grid.contents = Dots.bitmap(size: size, scale: scale) { context in
                 for column in 0..<columns {
                     let alpha = fades ? 0.25 + 0.75 * Double(column) / Double(max(columns - 1, 1)) : 1
                     context.setFillColor(RGB.white.cg(alpha))
-                    for row in 0..<rows {
+                    for row in 0..<rows where holds?(column, row) ?? true {
                         Dots.dot(context, x: CGFloat(column) * pitch + offset, y: CGFloat(row) * pitch + offset, diameter: diameter, scale: scale)
                     }
                 }
@@ -522,7 +537,7 @@ final class Board: NSView, VoiceFollower {
             return
         }
         track.step(time)
-        bars.set(levels: scaled(track.levels))
+        bars.set(levels: scaled(track.flowing))
     }
 }
 

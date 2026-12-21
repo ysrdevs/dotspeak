@@ -6,8 +6,8 @@ import AppKit
 /// what is heard and slowly down again, a dot at the end of a bar can be partly lit, and the bars move along
 /// many times a second.
 ///
-/// The small one shows it from the middle instead: the newest moment there, and older ones further out on both
-/// sides, lower the further they are.
+/// The pill's shows it from the middle instead: the newest moment there, and older ones further out on both
+/// sides, lower the further they are. Its dots are the pill's own shape, so it fills the pill from end to end.
 final class MeterView: NSView, VoiceFollower {
     static let columns = 21
     static let rows = 7
@@ -44,11 +44,16 @@ final class MeterView: NSView, VoiceFollower {
     /// True while the meter moves by itself.
     var isMoving: Bool { if case .wave = motion { return true } else { return false } }
 
-    init(columns: Int = MeterView.columns, fromMiddle: Bool = false) {
+    /// Which dots there are, by column and row. Nil is all of them.
+    private let holds: ((Int, Int) -> Bool)?
+
+    init(columns: Int = MeterView.columns, fromMiddle: Bool = false, pace: Double = VoiceTrack.pace, holds: ((Int, Int) -> Bool)? = nil) {
         self.columns = columns
         self.fromMiddle = fromMiddle
-        track = VoiceTrack(columns: columns)
+        self.holds = holds
+        track = VoiceTrack(columns: columns, pace: pace)
         bars = DotBars(columns: columns, rows: Self.rows, pitch: Self.pitch)
+        bars.holds = holds
         super.init(frame: CGRect(origin: .zero, size: Self.size(columns: columns)))
         wantsLayer = true
         layer?.addSublayer(unlit)
@@ -70,7 +75,7 @@ final class MeterView: NSView, VoiceFollower {
             if scale != drawnScale {
                 drawnScale = scale
                 unlit.contentsScale = scale
-                unlit.contents = Dots.grid(columns: columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.08))
+                unlit.contents = Dots.grid(columns: columns, rows: Self.rows, pitch: Self.pitch, scale: scale, color: RGB.white.cg(0.08), holds: holds)
             }
         }
         bars.fit(scale: scale)
@@ -210,7 +215,10 @@ final class MeterView: NSView, VoiceFollower {
     }
 
     private func place() {
-        bars.set(levels: wave ?? (fromMiddle ? Self.outwards(track.levels) : track.levels))
+        // While it follows a voice the columns flow along; standing still they are what was heard.
+        var levels = track.levels
+        if case .voice = motion { levels = track.flowing }
+        bars.set(levels: wave ?? (fromMiddle ? Self.outwards(levels) : levels))
     }
 }
 
@@ -222,13 +230,26 @@ final class HudView: FlippedView {
     /// The card, with its line of words under the word in dots.
     nonisolated static let tall: CGFloat = 50
     nonisolated static let size = CGSize(width: 328, height: tall)
-    /// The pill.
-    nonisolated static let pill = CGSize(width: 70, height: 34)
+    /// The pill: its dots, and the same dark edge all the way round them.
+    nonisolated static let pillColumns = 23
+    nonisolated static let pillEdge: CGFloat = 7
+    nonisolated static let pill = CGSize(width: CGFloat(pillColumns) * MeterView.pitch + 2 * (pillEdge + 1), height: CGFloat(MeterView.rows) * MeterView.pitch + 2 * pillEdge)
     static let pillFill = RGB(0x151517)
 
+    /// Whether the pill has a dot at a column and row: every one that is clear of its round ends.
+    nonisolated static func pillHolds(_ column: Int, _ row: Int) -> Bool {
+        let pitch = MeterView.pitch
+        let radius = pill.height / 2
+        let x = pillEdge + 1 + (CGFloat(column) + 0.5) * pitch
+        let y = pillEdge + (CGFloat(row) + 0.5) * pitch
+        let nearest = min(max(x, radius), pill.width - radius)
+        return hypot(x - nearest, y - radius) <= radius - pillEdge
+    }
+
     let meter = MeterView()
-    /// The pill's own meter: fewer columns, the voice from the middle outwards, and no dots where it is silent.
-    let small = MeterView(columns: 11, fromMiddle: true)
+    /// The pill's own meter: the voice from the middle outwards, in dots the shape of the pill. It moves along
+    /// faster than the card's, so the ends are never far behind the voice.
+    let small = MeterView(columns: HudView.pillColumns, fromMiddle: true, pace: 40, holds: HudView.pillHolds)
     /// Whether this is the pill. Set before the view is laid out.
     var isPill = false { didSet { if isPill != oldValue { dress(moving: true) } } }
     /// Wide enough for the longest word the panel says, NOTHING HEARD.
@@ -251,7 +272,6 @@ final class HudView: FlippedView {
         line.lineBreakMode = .byTruncatingHead
         line.wantsLayer = true
         clock.showsGrid = false
-        small.showsGrid = false
         for view in [meter, small, word, clock, line] as [NSView] { addSubview(view) }
         dress(moving: false)
     }
@@ -277,7 +297,8 @@ final class HudView: FlippedView {
 
     override func layout() {
         super.layout()
-        small.frame = CGRect(origin: CGPoint(x: (bounds.width - small.size.width) / 2, y: ((bounds.height - small.size.height) / 2).rounded()), size: small.size)
+        // On whole points, so its dots are whole pixels on any screen.
+        small.frame = CGRect(origin: CGPoint(x: ((bounds.width - small.size.width) / 2).rounded(), y: ((bounds.height - small.size.height) / 2).rounded()), size: small.size)
         let top: CGFloat = 10
         meter.frame = CGRect(origin: CGPoint(x: 14, y: ((bounds.height - MeterView.size.height) / 2).rounded()), size: MeterView.size)
         let left = meter.frame.maxX + 12

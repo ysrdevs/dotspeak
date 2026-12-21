@@ -30,8 +30,8 @@ extension Dots {
             top = ((size.height - CGFloat(rows) * pitch) / 2).rounded()
         }
 
-        func origin(column: Int, row: Int, diameter: CGFloat) -> CGPoint {
-            let offset = (pitch - diameter) / 2
+        func origin(column: Int, row: Int, diameter: CGFloat, scale: CGFloat) -> CGPoint {
+            let offset = Dots.inset(pitch: pitch, diameter: diameter, scale: scale)
             return CGPoint(x: left + CGFloat(column) * pitch + offset, y: top + CGFloat(row) * pitch + offset)
         }
     }
@@ -44,7 +44,7 @@ extension Dots {
             context.setFillColor(color)
             for row in 0..<layout.rows {
                 for column in 0..<layout.columns {
-                    let point = layout.origin(column: column, row: row, diameter: diameter)
+                    let point = layout.origin(column: column, row: row, diameter: diameter, scale: scale)
                     dot(context, x: point.x, y: point.y, diameter: diameter, scale: scale)
                 }
             }
@@ -61,7 +61,7 @@ extension Dots {
             context.setFillColor(color)
             for (row, line) in glyph.enumerated() {
                 for (column, mark) in line.enumerated() where mark == "#" {
-                    let point = layout.origin(column: left + column, row: top + row, diameter: diameter)
+                    let point = layout.origin(column: left + column, row: top + row, diameter: diameter, scale: scale)
                     dot(context, x: point.x, y: point.y, diameter: diameter, scale: scale)
                 }
             }

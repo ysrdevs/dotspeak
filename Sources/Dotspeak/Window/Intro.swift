@@ -671,7 +671,7 @@ final class WelcomePane: FlippedView {
         demo.isHidden = false
         typed.isHidden = true
         demo.show(state: .listening, heard: "", note: "", message: nil, elapsed: 5, key: "fn", live: false)
-        demo.small.set(Demo.voice)
+        demo.small.set(Demo.pillVoice)
     }
 
     /// How the made-up dictation stands after `time`: it listens, writes, says Typed, and begins again.

@@ -296,9 +296,18 @@ enum CoreSelfTest {
         check(meter.levels.last == 0.5 && meter.levels.first == 0, "panel: a short voice sits at the right with silence before it")
         let spread = MeterView.outwards([0, 0, 0, 0.8, 1])
         check(spread[2] == 1 && abs(spread[1] - 0.6) < 0.001 && spread[1] == spread[3] && spread[0] == 0 && spread[4] == 0, "pill: the newest moment of the voice is in the middle, and older ones further out and lower")
-        let small = MeterView(columns: 11, fromMiddle: true)
+        let small = HudView(frame: CGRect(origin: .zero, size: HudView.pill)).small
         small.push(1)
-        check(small.levels.count == 11 && small.size.width == 33 && HudView.pill.width < HudView.size.width / 4, "pill: its meter is eleven columns, in a pill a fraction of the card's width")
+        check(small.levels.count == HudView.pillColumns && small.levels.count % 2 == 1 && HudView.pill.width < HudView.size.width / 3, "pill: its meter has a middle column, in a pill a fraction of the card's width")
+        let edge = (HudView.pill.width - small.size.width) / 2
+        check(edge == edge.rounded() && edge <= HudView.pillEdge + 1 && (HudView.pill.height - small.size.height) / 2 == HudView.pillEdge, "pill: its dots reach from one end to the other, on whole points")
+        let last = HudView.pillColumns - 1, low = MeterView.rows - 1
+        check(HudView.pillHolds(0, MeterView.rows / 2) && HudView.pillHolds(last, MeterView.rows / 2) && !HudView.pillHolds(0, 0) && !HudView.pillHolds(last, low) && HudView.pillHolds(HudView.pillColumns / 2, 0), "pill: its dots are the shape of the pill, with none in the corners of its round ends")
+        check((0..<HudView.pillColumns).allSatisfy { column in (0..<MeterView.rows).allSatisfy { HudView.pillHolds(column, $0) == HudView.pillHolds(last - column, low - $0) } }, "pill: and the same at both ends, above and below")
+        for (pitch, scale) in [(2.0, 1.0), (3, 1), (2, 2), (3, 2), (6, 1), (6, 2)] as [(CGFloat, CGFloat)] {
+            let dot = Dots.diameter(pitch: pitch, scale: scale), inset = Dots.inset(pitch: pitch, diameter: dot, scale: scale)
+            check(dot * scale == (dot * scale).rounded() && dot < pitch && inset * scale == (inset * scale).rounded(), "dots: at \(Int(pitch)) points on a \(Int(scale))x screen a dot is whole pixels, starts on one and leaves dark before the next")
+        }
         var said = HudView.words(state: .listening, heard: "", note: "", message: nil, elapsed: 0, key: "fn")
         check(said.word == "LISTENING" && said.line == "Speak, then let go to type it" && !said.said, "panel: it says how to go on while nothing is heard yet")
         said = HudView.words(state: .listening, heard: "hello\nthere", note: "", message: nil, elapsed: 65, key: "fn")
@@ -311,8 +320,9 @@ enum CoreSelfTest {
         check(said.word == "COPIED" && said.clock.isEmpty && said.colour == Look.accent, "panel: afterwards it says what happened to the text")
         let area = CGRect(x: 0, y: 0, width: 1440, height: 875)
         check(Hud.origin(in: area, atBottom: false) == CGPoint(x: 556, y: 815) && Hud.origin(in: area, atBottom: true) == CGPoint(x: 556, y: 24), "panel: it sits in the middle, above the bottom or under the menu bar")
-        check(Hud.origin(in: area, atBottom: false, size: HudView.pill).y == 831, "pill: under the menu bar it sits right under it")
-        check(HudStage.cardFrame(HudView.pill, atBottom: true).midX == HudStage.size.width / 2 && HudStage.cardFrame(HudView.pill, atBottom: true).maxY == HudStage.cardFrame(HudView.size, atBottom: true).maxY, "pill: it is in the middle, with its lower edge where the card's is")
+        check(Hud.origin(in: area, atBottom: false, size: HudView.pill).y == 875 - HudView.pill.height - 10, "pill: under the menu bar it sits right under it")
+        let pillFrame = HudStage.cardFrame(HudView.pill, atBottom: true)
+        check(abs(pillFrame.midX - HudStage.size.width / 2) <= 0.5 && pillFrame.minX == pillFrame.minX.rounded() && pillFrame.minY == pillFrame.minY.rounded() && pillFrame.maxY == HudStage.cardFrame(HudView.size, atBottom: true).maxY, "pill: it is in the middle on whole points, with its lower edge where the card's is")
         said = HudView.words(state: .listening, heard: "hello there", note: "", message: nil, elapsed: 3, key: "fn", live: false)
         check(said.word == "LISTENING" && !said.said && said.clock == "0:03", "panel: with the words switched off it does not show what is heard")
         check(HudView.form(live: true, note: "", message: nil) == HudView.size && HudView.form(live: false, note: "", message: nil) == HudView.pill, "pill: with the words switched off the panel is only a pill")
@@ -339,6 +349,19 @@ enum CoreSelfTest {
         for _ in 0..<30 { slower.step(1.0 / 60) }
         let moved = along.levels.filter { $0 > 0 }.count
         check((13...14).contains(moved) && slower.levels.filter { $0 > 0 }.count == moved, "meter: the voice moves along at its own pace, whatever the screen's")
+        var flow = VoiceTrack(columns: 4)
+        flow.set([0.2, 0.4, 0.6, 0.8])
+        check(flow.flowing == flow.levels, "meter: standing still it shows what was heard, column for column")
+        flow.hear([0.8], each: 1)
+        flow.step(0.5 / VoiceTrack.pace)
+        let between = flow.flowing
+        check(abs(between[0] - 0.3) < 0.01 && abs(between[1] - 0.5) < 0.01 && between[3] == flow.level, "meter: between two moves each column is part of the way to the next, so the voice flows along")
+        flow.step(0.5 / VoiceTrack.pace)
+        check(abs(flow.flowing[0] - 0.4) < 0.01 && abs(flow.flowing[1] - 0.6) < 0.01, "meter: and is there when the move comes")
+        var quick = VoiceTrack(columns: 40, pace: 40)
+        quick.hear([1], each: 1)
+        for _ in 0..<60 { quick.step(1.0 / 120) }
+        check(quick.levels.filter { $0 > 0 }.count > moved, "meter: the pill's moves along faster, so its ends are never far behind")
         var late = VoiceTrack(columns: 4)
         late.hear([Float](repeating: 1, count: 50) + [0], each: 0.02)
         late.step(VoiceTrack.behind + 0.05)

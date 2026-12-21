@@ -212,7 +212,7 @@ enum Film {
             hud.panel.setFrameOrigin(CGPoint(x: -30000, y: -20000))
             if let moment { hud.show(moment, live: live) }
             hud.view.meter.set(Demo.voice)
-            hud.view.small.set(Demo.voice)
+            hud.view.small.set(Demo.pillVoice)
         }
         switch name {
         case "hud-in":

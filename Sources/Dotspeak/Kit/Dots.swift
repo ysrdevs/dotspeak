@@ -24,16 +24,25 @@ enum Dots {
         if diameter * scale < 2.5 { context.fill(rect) } else { context.fillEllipse(in: rect) }
     }
 
-    /// How big a dot is for a pitch: three quarters of it, and a whole pixel at least.
+    /// How big a dot is for a pitch: three quarters of it and a whole pixel at least, with a pixel of dark left
+    /// between it and the next wherever there are two pixels to a dot.
     static func diameter(pitch: CGFloat, scale: CGFloat) -> CGFloat {
-        max((pitch * 0.75 * scale).rounded(), 1) / scale
+        let room = (pitch * scale).rounded()
+        let dot = max((pitch * 0.75 * scale).rounded(), 1)
+        return (room >= 2 ? min(dot, room - 1) : dot) / scale
+    }
+
+    /// How far into its place a dot starts: in the middle of it as nearly as whole pixels allow. A dot that
+    /// starts between two pixels is smeared over both, and on a screen with a pixel to a point that is a blur.
+    static func inset(pitch: CGFloat, diameter: CGFloat, scale: CGFloat) -> CGFloat {
+        ((pitch - diameter) / 2 * scale).rounded(.down) / scale
     }
 
     /// Words on a dot display: the lit dots in `lit`, and every other dot of the grid in `unlit` when given.
     static func text(_ text: String, columns: Int, pitch: CGFloat, scale: CGFloat, lit: CGColor, unlit: CGColor?, align: Align = .centre) -> CGImage? {
         let size = CGSize(width: CGFloat(columns) * pitch, height: CGFloat(DotFont.height) * pitch)
         let diameter = diameter(pitch: pitch, scale: scale)
-        let offset = (pitch - diameter) / 2
+        let offset = inset(pitch: pitch, diameter: diameter, scale: scale)
         let width = DotFont.columns(text)
         let start: Int
         switch align {
@@ -65,14 +74,15 @@ enum Dots {
 
     enum Align { case left, centre, right }
 
-    /// A grid of dots, `columns` by `rows`, every one in `color`. Used as a picture and as a mask.
-    static func grid(columns: Int, rows: Int, pitch: CGFloat, scale: CGFloat, color: CGColor) -> CGImage? {
+    /// A grid of dots, `columns` by `rows`, every one in `color`. Used as a picture and as a mask. With `holds`,
+    /// only the dots it says yes to, by column and row.
+    static func grid(columns: Int, rows: Int, pitch: CGFloat, scale: CGFloat, color: CGColor, holds: ((Int, Int) -> Bool)? = nil) -> CGImage? {
         let diameter = diameter(pitch: pitch, scale: scale)
-        let offset = (pitch - diameter) / 2
+        let offset = inset(pitch: pitch, diameter: diameter, scale: scale)
         return bitmap(size: CGSize(width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch), scale: scale) { context in
             context.setFillColor(color)
             for row in 0..<rows {
-                for column in 0..<columns {
+                for column in 0..<columns where holds?(column, row) ?? true {
                     dot(context, x: CGFloat(column) * pitch + offset, y: CGFloat(row) * pitch + offset, diameter: diameter, scale: scale)
                 }
             }
@@ -82,7 +92,7 @@ enum Dots {
     /// A picture in dots: the rows of `glyph`, "#" lit in `color` and "." in `unlit` when given.
     static func glyph(_ glyph: [String], pitch: CGFloat, scale: CGFloat, color: CGColor, unlit: CGColor? = nil) -> CGImage? {
         let diameter = diameter(pitch: pitch, scale: scale)
-        let offset = (pitch - diameter) / 2
+        let offset = inset(pitch: pitch, diameter: diameter, scale: scale)
         let size = glyphSize(glyph, pitch: pitch)
         return bitmap(size: size, scale: scale) { context in
             for (row, line) in glyph.enumerated() {

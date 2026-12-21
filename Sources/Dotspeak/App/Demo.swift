@@ -68,6 +68,8 @@ enum Demo {
         NotificationCenter.default.post(name: .entriesChanged, object: nil)
     }
 
+    /// A voice for the pill's picture: the newest moment, which is in its middle, is a raised voice.
+    static var pillVoice: [Float] { Array(voice.prefix(15)) }
     /// A voice for the small panel's picture: it rises and falls like speech.
     static let voice: [Float] = [0.1, 0.3, 0.55, 0.35, 0.7, 0.95, 0.6, 0.3, 0.12, 0.34, 0.68, 0.4, 0.2, 0.5, 0.9, 0.66, 0.36, 0.7, 0.42, 0.2, 0.36]
 
@@ -137,7 +139,7 @@ enum Demo {
         switch scene {
         case "hud-short":
             view.show(state: .listening, heard: "Hi Nadia, the photos from Saturday are in.", note: "", message: nil, elapsed: 5, key: "fn", live: false)
-            view.small.set(voice)
+            view.small.set(pillVoice)
         case "hud-locked":
             view.show(state: .locked, heard: "", note: "", message: nil, elapsed: 2, key: "fn")
             view.meter.set(Array(voice.suffix(6)))

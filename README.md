@@ -6,7 +6,7 @@ Hold a key, speak, and the words are typed where the cursor is. Free and open so
 
 The speech is written down on this Mac: by macOS's own recognition, or by a model you choose. Dotspeak has no account and no dependencies.
 
-![The pill while listening: a dark pill with a small meter of dots](docs/pill.png)
+![The pill while listening: a dark pill full of dots, lit from the middle outwards as far as the voice is loud](docs/pill.png)
 
 ## How to use it
 

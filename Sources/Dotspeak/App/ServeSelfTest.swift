@@ -127,6 +127,7 @@ enum ServeSelfTest {
         }
         parts()
         await router()
+        await stopping()
         await live()
         return SelfTest.finish()
     }
@@ -271,6 +272,89 @@ enum ServeSelfTest {
         check(json(await mcp(["jsonrpc": "2.0", "id": 6, "method": "ping"]))["result"] != nil, "serve: MCP answers a ping")
         let bad = await Router.answer(request("POST", "/mcp", token: token, body: Data("{".utf8)), token: token, port: 5000)
         check(bad.status == 400 && (json(bad)["error"] as? [String: Any])?["code"] as? Int == -32700, "serve: and says when a message is not JSON")
+    }
+
+    // MARK: - Stopping while the file is still read
+
+    /// Four hours take seconds to read. Whoever stops meanwhile does not wait for the rest.
+    private static func stopping() async {
+        let scratch = App.home.appendingPathComponent("stop-check", isDirectory: true)
+        let dropped = Recordings.inbox.appendingPathComponent("one", isDirectory: true)
+        for folder in [scratch, dropped] { try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let minute = scratch.appendingPathComponent("minute.wav")
+        try? wav((0..<960_000).map { 0.2 * sin(Float($0) * 0.3) }).write(to: minute)
+
+        // Stopped the moment it is asked for the n-th time whether it was.
+        func read(stoppedAt last: Int) async -> (asked: Int, count: Int, problem: Error?) {
+            var asked = 0
+            do {
+                let samples = try await Sound.samples(of: minute, stopped: { asked += 1; return asked >= last })
+                return (asked, samples.count, nil)
+            } catch { return (asked, 0, error) }
+        }
+        let whole = await read(stoppedAt: .max)
+        check(whole.asked > 10 && whole.count == 960_000 && whole.problem == nil, "stopping: a file that nobody stops is read whole")
+        var right = true
+        for last in [1, 2, whole.asked / 2, whole.asked - 2, whole.asked - 1, whole.asked] {
+            let got = await read(stoppedAt: last)
+            // The same file does not come in the same number of pieces every time: it can be over before the stop.
+            let stopped = got.problem as? TranscriptProblem == .stopped
+            if stopped ? got.asked > last + 1 : got.problem != nil || got.asked >= last { right = false }
+        }
+        check(right, "stopping: stopped before the first of it, in the middle or at the last of it, it is read no further")
+
+        // Files as long as a model's and with nothing in them: enough to be asked, and never loaded here.
+        let borrowed = App.environment["DOTSPEAK_MODELS"] == nil && !Models.shared.has(.parakeet)
+        if borrowed {
+            for file in Engine.parakeet.files {
+                let place = Models.folder(.parakeet).appendingPathComponent(file.path)
+                try? FileManager.default.createDirectory(at: place.deletingLastPathComponent(), withIntermediateDirectories: true)
+                FileManager.default.createFile(atPath: place.path, contents: nil)
+                truncate(place.path, off_t(file.size))
+            }
+            Models.shared.lookAgain()
+        }
+        defer { if borrowed { Models.shared.remove(.parakeet) } }
+
+        // Four hours of silence, which take no room on the disk.
+        var head = wav([])
+        let bytes = 4 * 3600 * 32000
+        head.replaceSubrange(4..<8, with: withUnsafeBytes(of: UInt32(36 + bytes).littleEndian) { Data($0) })
+        head.replaceSubrange(40..<44, with: withUnsafeBytes(of: UInt32(bytes).littleEndian) { Data($0) })
+        let long = dropped.appendingPathComponent("long.wav"), next = scratch.appendingPathComponent("next.wav")
+        for file in [long, next] {
+            try? head.write(to: file)
+            truncate(file.path, off_t(head.count + bytes))
+        }
+
+        final class Flag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var up = false
+            func raise() { lock.withLock { up = true } }
+            var isUp: Bool { lock.withLock { up } }
+        }
+        let flag = Flag()
+        async let going = Desk.write(Ask(file: next), gone: { flag.isUp })
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        flag.raise()
+        var refusal: Refusal?
+        if case .failure(let why) = await going { refusal = why }
+        check(refusal?.code == "stopped" && refusal?.status == 499, "stopping: whoever goes away while the file is read is answered as one who goes away later")
+
+        let store = Recordings.shared
+        store.clear()
+        store.take([long], borrowed: true)
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        check(store.work == Recordings.Work(name: "long.wav"), "stopping: a dropped file is being read")
+        store.stop()
+        store.take([next])
+        for _ in 0..<400 where store.work?.name == "long.wav" { try? await Task.sleep(nanoseconds: 5_000_000) }
+        check(store.work == Recordings.Work(name: "next.wav") && store.problem == nil && store.entries.isEmpty, "stopping: stopped, nothing is said to be wrong with it, and the file handed over since is begun")
+        check(!FileManager.default.fileExists(atPath: dropped.path), "stopping: a file that was made for the drop is deleted")
+        store.stop()
+        for _ in 0..<400 where store.work != nil { try? await Task.sleep(nanoseconds: 5_000_000) }
+        check(store.work == nil && store.problem == nil && FileManager.default.fileExists(atPath: next.path), "stopping: and one that was not is left where it is")
     }
 
     // MARK: - The server itself

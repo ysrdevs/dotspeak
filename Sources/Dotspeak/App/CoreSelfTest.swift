@@ -849,6 +849,189 @@ enum CoreSelfTest {
         check(!window.isOpen, "about: and closes")
     }
 
+    // MARK: The words and the saved texts
+
+    /// Lists of no words up to far more than fit in the window: only what is seen is made, and what is seen is right.
+    private static func listed(_ page: EntryPane, _ window: MainWindow) {
+        let words = page.kind == .terms
+        let what = words ? "dictionary" : "snippets"
+        let preferences = Preferences.shared
+        let (terms, snippets) = (preferences.terms, preferences.snippets)
+        guard let scroll = page.subviews.compactMap({ $0 as? NSScrollView }).first, let list = scroll.documentView else { return check(false, "\(what): it has a list") }
+        func open() {
+            window.show(.history)
+            window.show(words ? .dictionary : .snippets)
+            window.root.layoutSubtreeIfNeeded()
+        }
+        func keep(_ count: Int) {
+            if words {
+                // One in seven was heard in more ways than there is room for.
+                preferences.terms = (0..<count).map { i in Term(id: "\(i)", write: "Word\(i)", heard: (0..<(i % 7 == 1 ? 60 : i % 3)).map { "said \(i) \($0)" }) }
+            } else {
+                preferences.snippets = (0..<count).map { Snippet(id: "\($0)", trigger: "text \($0)", text: "\($0) Example Road\nSpringfield") }
+            }
+            open()
+        }
+        func ids() -> [String] { words ? preferences.terms.map(\.id) : preferences.snippets.map(\.id) }
+        func go(_ y: CGFloat) { scroll.contentView.scroll(to: CGPoint(x: 0, y: y)) }
+        func end() -> CGFloat { list.frame.height - scroll.contentView.bounds.height }
+        func made() -> Int { list.subviews.filter { $0 is EntryRow }.count }
+        func add(_ name: String) {
+            page.first.text = name
+            page.second.text = "as heard"
+            page.save()
+        }
+        /// Every row that belongs in sight is there once, in its place, and says what it should; and no other is seen.
+        func right() -> Bool {
+            window.root.layoutSubtreeIfNeeded()
+            let seen = scroll.contentView.bounds
+            let kept = words ? preferences.terms.map { ($0.id, $0.write, $0.heard.joined(separator: ", ")) } : preferences.snippets.map { ($0.id, $0.trigger, EntryPane.oneLine($0.text)) }
+            let rows = list.subviews.compactMap { $0 as? EntryRow }.filter { !$0.isHidden && $0.frame.intersects(seen) }.sorted { $0.frame.minY < $1.frame.minY }
+            let places = kept.indices.filter { 10 + CGFloat($0) * EntryRow.height < seen.maxY && 10 + CGFloat($0 + 1) * EntryRow.height > seen.minY }
+            return list.frame.height == max(CGFloat(kept.count) * EntryRow.height + 56, scroll.frame.height) && page.none.isHidden == !kept.isEmpty
+                && rows.count == places.count && zip(rows, places).allSatisfy { row, index in
+                    let (id, name, detail) = kept[index]
+                    return row === page.live[index] && row.id == id && row.name.stringValue == name && row.detail.stringValue == detail && row.selected == (id == page.editing)
+                        && row.initial == (words ? String(name.prefix(1)).uppercased() : "") && row.accessibilityLabel()?.hasPrefix(name) == true
+                        && row.frame == CGRect(x: 0, y: 10 + CGFloat(index) * EntryRow.height, width: seen.width, height: EntryRow.height)
+                }
+        }
+
+        for count in [0, 1, 100, 3000] {
+            keep(count)
+            var held = right() && page.live.count <= count
+            let end = end()
+            for y in stride(from: CGFloat(0), through: min(end, 1500), by: 37) { go(y); held = held && right() }
+            for y in [end / 2, end, 41, end / 3, end, 0] { go(y); held = held && right() }
+            check(held && (count <= EntryPane.few || page.live.count < 60) && made() < EntryPane.few + 60, "\(what): with \(count) kept, the right rows are in their places wherever it is scrolled to, and of a long list only those are made")
+
+            add("New one")
+            held = right() && ids().count == count + 1 && page.live[0]?.name.stringValue == "New one"
+            go(end)
+            add("Another")
+            held = held && right()
+            page.remove(ids()[1])
+            held = held && right() && ids().count == count + 1
+            go(1e6)
+            if let last = ids().last { page.remove(last) }
+            held = held && right() && ids().count == count
+            go(0)
+            check(held && right(), "\(what): with \(count), one can be added and removed from wherever it is scrolled to")
+        }
+
+        // The fields are above the list, so what is typed in them has nothing to do with which rows there are.
+        page.edit("5")
+        page.second.text = "changed"
+        let (name, typing) = (page.first.text, window.window.firstResponder)
+        go(40000)
+        var held = right() && page.editing == "5" && page.first.text == name && page.second.text == "changed" && window.window.firstResponder === typing && typing !== window.root && !page.live.values.contains { $0.selected }
+        go(0)
+        held = held && right() && page.live.values.filter(\.selected).map(\.id) == ["5"]
+        go(40000)
+        page.save()
+        go(0)
+        check(held && right() && page.editing == nil && page.live.values.first { $0.id == "5" }?.detail.stringValue == "changed", "\(what): one being changed keeps its words and the cursor while its row is out of sight, and is saved from there")
+        check(!(page.live[0]?.acceptsFirstResponder ?? true) && page.first.field.nextKeyView === page.second.field && page.second.field.nextKeyView === page.first.field, "\(what): Tab goes between the two fields and never to a row")
+
+        go(9000)
+        let shown = page.live.values.first { $0.frame.intersects(scroll.contentView.bounds) }
+        let id = shown?.id
+        shown?.onClick()
+        held = id != nil && page.editing == id
+        page.stopEditing()
+        shown?.delete.action?()
+        check(held && id.map { !ids().contains($0) } == true && right(), "\(what): a row used again changes and removes what it shows now")
+
+        // Learnt while another page was in front.
+        if words { preferences.terms = Fixes.learn((0..<8).map { Fixes.Change(heard: "learnt \($0)", write: "Learnt\($0)", likely: true) }, into: preferences.terms) }
+        let place = scroll.contentView.bounds.origin
+        open()
+        check(right() && scroll.contentView.bounds.origin == place, "\(what): opened again it is where it was, with what was learnt since")
+
+        // The Mac asks for more than is seen when it has time, and scrolls as far as it is told there is.
+        let few = page.live.count
+        list.prepareContent(in: list.bounds)
+        let more = page.live.count
+        for _ in 0..<20 { list.prepareContent(in: list.bounds) }
+        check(more > few && more - few <= 8 && page.live.count < 60 && right(), "\(what): more is made ready ahead of a scroll, a few rows at a time and never the whole list")
+
+        let size = window.window.frame.size
+        held = true
+        for next in [MainWindow.smallest, CGSize(width: 2400, height: 1500), size] {
+            window.window.setContentSize(next)
+            held = held && right()
+            go(5000)
+            held = held && right()
+        }
+        check(held, "\(what): and in a small window and a large one")
+
+        // As many as most people have: all of them are there a moment later, and stay.
+        func wait(_ seconds: TimeInterval) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        func ready() -> Bool {
+            for _ in 0..<200 where page.live.count < ids().count { wait(0.02) }
+            return page.live.count == ids().count && right()
+        }
+        keep(0)
+        keep(EntryPane.few - 1)
+        go(0)
+        let first = page.live
+        held = first.count < 30 && ready()
+        let all = page.live
+        for y in [40, 900, end(), 333, 0] as [CGFloat] { go(y); held = held && right() }
+        check(held && page.live == all && first.allSatisfy { all[$0.key] === $0.value } && made() == list.subviews.filter { ($0 as? EntryRow)?.isHidden == false }.count, "\(what): the rows of a short list that cannot be seen are made while nothing else goes on, and stay, so that a scroll makes nothing")
+        add("New one")
+        page.remove("90")
+        held = right() && ready() && page.live[60] === all[59]
+        for name in ["One more", "And one", "And another"] { add(name); held = held && right() }
+        for id in ids().prefix(3) { page.remove(id); held = held && right() }
+        check(held && ready(), "\(what): one that comes, or goes out of sight, leaves the others their rows, and a list may grow long and short again")
+
+        // They wait for whatever else is going on.
+        func waits(_ use: (Int) -> Void) -> Bool {
+            keep(0)
+            keep(EntryPane.few)
+            for _ in 0..<500 where page.live.count < 40 { wait(0.002) }
+            use(0)
+            let count = page.live.count
+            for i in 1..<30 { use(i); wait(0.01) }
+            return count >= 40 && page.live.count <= count + 1 && count < EntryPane.few
+        }
+        check(waits { page.first.text = "abc\($0)"; page.first.onChange() } && ready() && waits { go(CGFloat($0 % 2)) } && ready(), "\(what): no row is made while the fields are typed in or the list is scrolled, and the rest are when that is over")
+        go(0)
+        check(waits { window.window.setContentSize(CGSize(width: size.width + CGFloat($0), height: size.height)); window.root.layoutSubtreeIfNeeded() } && ready(), "\(what): nor while the window is made larger")
+        window.window.setContentSize(size)
+        held = waits { if $0 == 0 { window.show(.history) } }
+        open()
+        held = held && ready() && waits { if $0 == 0 { window.close() } }
+        open()
+        check(held && ready(), "\(what): nor with another page in front or the window closed")
+        page.first.text = ""
+
+        // Of a long list the ones next to what is seen are made ready, and scrolling uses the same rows again.
+        keep(3000)
+        go(0)
+        wait(1)
+        let near = page.live.count
+        go(60000)
+        wait(1)
+        let before = made()
+        for y in stride(from: CGFloat(60000), through: 70000, by: 200) { go(y) }
+        check(near > first.count && near < 60 && right() && made() == before && page.live.count < 60, "\(what): of a long list a window's height more is made, and scrolling makes no more than that")
+
+        // What an assistive app is told: every one, from top to bottom, whether it can be seen or not.
+        keep(100)
+        go(0)
+        func names() -> [String] { words ? preferences.terms.map(\.write) : preferences.snippets.map(\.trigger) }
+        func told() -> [String] { (list.accessibilityChildren() ?? []).compactMap { ($0 as? NSAccessibilityProtocol)?.accessibilityValue() as? String }.filter(names().contains) }
+        held = page.live.count < 100 && told() == names() && page.live.count == 100
+        add("New one")
+        page.remove("50")
+        check(held && told() == names() && names().count == 100 && right(), "\(what): VoiceOver is told of the whole list, in its order, and of every change to it")
+
+        (preferences.terms, preferences.snippets) = (terms, snippets)
+        open()
+    }
+
     // MARK: Putting a dictation right
 
     private static func fixing() async {
@@ -1379,14 +1562,14 @@ enum CoreSelfTest {
         window.show(.dictionary)
         root.layoutSubtreeIfNeeded()
         let dictionary = root.dictionary
-        check(dictionary.rows.count == 5 && dictionary.rows[0].detail.stringValue == "dot speak, dots peak", "dictionary: the words are listed with how they were heard")
+        check(dictionary.live.count == 5 && dictionary.live[0]?.detail.stringValue == "dot speak, dots peak", "dictionary: the words are listed with how they were heard")
         check(!dictionary.save(), "dictionary: an empty word is not kept")
-        let kept = dictionary.rows[0]
+        let kept = dictionary.live[0]
         dictionary.first.text = " Xcode "
         dictionary.second.text = "ex code, , x code"
         check(dictionary.save() && Preferences.shared.terms.first == Preferences.shared.terms.first(where: { $0.write == "Xcode" }) && Preferences.shared.terms.first?.heard == ["ex code", "x code"], "dictionary: a new word goes first, with its other hearings")
-        check(dictionary.rows[1] === kept && dictionary.rows[0].name.stringValue == "Xcode", "dictionary: the words that were there keep their rows under it")
-        check(dictionary.rows.count == 6 && dictionary.first.text.isEmpty && Rules.apply("open ex code", Preferences.shared.rules) == "Open Xcode", "dictionary: and is used from then on")
+        check(dictionary.live[1] === kept && kept != nil && dictionary.live[0]?.name.stringValue == "Xcode", "dictionary: the words that were there keep their rows under it")
+        check(dictionary.live.count == 6 && dictionary.first.text.isEmpty && Rules.apply("open ex code", Preferences.shared.rules) == "Open Xcode", "dictionary: and is used from then on")
         if let id = Preferences.shared.terms.first?.id {
             dictionary.edit(id)
             check(dictionary.first.text == "Xcode" && dictionary.second.text == "ex code, x code" && dictionary.add.title == "Save" && !dictionary.cancel.isHidden, "dictionary: a click puts a word back in the fields")
@@ -1394,7 +1577,7 @@ enum CoreSelfTest {
             dictionary.save()
             check(Preferences.shared.terms.count == 6 && Preferences.shared.terms.first?.heard == ["ex code"] && dictionary.add.title == "Add", "dictionary: saving changes that word and adds none")
             dictionary.remove(id)
-            check(Preferences.shared.terms.count == 5 && dictionary.rows.count == 5, "dictionary: a word can be removed")
+            check(Preferences.shared.terms.count == 5 && dictionary.live.count == 5, "dictionary: a word can be removed")
         }
         dictionary.first.text = "github"
         dictionary.save()
@@ -1403,7 +1586,8 @@ enum CoreSelfTest {
         window.show(.snippets)
         root.layoutSubtreeIfNeeded()
         let snippets = root.snippets
-        check(snippets.rows.count == 3 && snippets.rows[0].detail.stringValue == "12 Example Road ↵ Springfield", "snippets: the saved texts are listed on one line each")
+        check(snippets.live.count == 3 && snippets.live[0]?.detail.stringValue == "12 Example Road ↵ Springfield", "snippets: the saved texts are listed on one line each")
+        for page in [dictionary, snippets] { listed(page, window) }
         snippets.first.text = "thanks"
         check(!snippets.save(), "snippets: a name with no text is not kept")
         snippets.second.text = "Thank you,\nSam"

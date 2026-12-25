@@ -537,7 +537,17 @@ final class HistoryPane: Page {
 final class EntryRow: HoverView {
     static let height: CGFloat = 41
 
-    let id: String
+    /// What a row says.
+    struct Item: Equatable {
+        var id: String
+        var name: String
+        var detail: String
+        /// What VoiceOver says of it.
+        var says: String
+    }
+
+    private var item: Item?
+    var id: String { item?.id ?? "" }
     let name = Make.label(size: 14, weight: .semibold, color: Look.text)
     let detail = Make.label(size: 12, color: Look.tertiary)
     let delete = RoundButton(symbol: "xmark", help: "Remove")
@@ -548,11 +558,10 @@ final class EntryRow: HoverView {
     var onClick: () -> Void = {}
     var selected = false { didSet { if selected != oldValue { paint() } } }
     /// What it is filed under: a letter, or nothing.
-    var initial = "" { didSet { if initial != oldValue { needsLayout = true } } }
+    private(set) var initial = ""
 
-    init(id: String) {
-        self.id = id
-        super.init(frame: .zero)
+    override init(frame: CGRect) {
+        super.init(frame: frame)
         wantsLayer = true
         letter.unlit = nil
         letter.align = .left
@@ -575,6 +584,17 @@ final class EntryRow: HoverView {
 
     override var mouseDownCanMoveWindow: Bool { false }
     override func mouseDown(with event: NSEvent) { onClick() }
+
+    func set(_ item: Item, initial: String, selected: Bool) {
+        self.selected = selected
+        guard item != self.item || letter.contentsScale != dotScale else { return }
+        self.item = item
+        name.stringValue = item.name
+        detail.stringValue = item.detail
+        self.initial = initial
+        setAccessibilityLabel(item.says)
+        needsLayout = true
+    }
 
     override func hoverChanged() {
         Motion.fade(delete, shown: hovering)
@@ -611,6 +631,24 @@ final class EntryRow: HoverView {
     }
 }
 
+/// The list of the words or the saved texts. The Mac asks for more of it than is seen while there is time, so that
+/// a scroll finds it there, and is told how much of that there is.
+final class EntryList: FlippedView {
+    var onPrepare: (CGRect) -> CGRect = { $0 }
+    /// Called when an assistive app asks what is in the list.
+    var onAsk: () -> Void = {}
+
+    override func prepareContent(in rect: NSRect) {
+        super.prepareContent(in: onPrepare(rect))
+    }
+
+    /// From top to bottom, whatever order the rows were made in.
+    override func accessibilityChildren() -> [Any]? {
+        onAsk()
+        return NSAccessibility.unignoredChildren(from: subviews.filter { !$0.isHidden }.sorted { $0.frame.minY < $1.frame.minY })
+    }
+}
+
 /// The user's own words, or their saved texts: a place to type one in, and the ones there are.
 @MainActor
 final class EntryPane: Page {
@@ -628,9 +666,23 @@ final class EntryPane: Page {
     let add = LitButton("Add")
     let cancel = QuietButton("Cancel")
     private let scroll: NSScrollView
-    private let list = FlippedView()
-    private let none: NSTextField
-    private(set) var rows: [EntryRow] = []
+    private let list = EntryList()
+    let none: NSTextField
+    private var items: [EntryRow.Item] = []
+    /// Up to this many, every row stays once it is made, so that a scroll finds them all there. With more than this,
+    /// so many rows make a scroll slower than using a few of them again does.
+    static let few = 300
+    /// Only the rows that can be seen are made at once, by where in the list they are: a long one costs nothing to
+    /// open. Those next to them follow while nothing else goes on.
+    private(set) var live: [Int: EntryRow] = [:]
+    /// The rows of a moment ago, by what they show, while the list is made again.
+    private var spare: [String: EntryRow] = [:]
+    /// Rows that went out of sight, hidden, for whatever comes into it next.
+    private var idle: [EntryRow] = []
+    /// Set once an assistive app has asked: from then on every row exists, so that it is told of the whole list.
+    private var whole = false
+    /// The room above the first row.
+    private static let lead: CGFloat = 10
     /// The one being changed, when one is.
     private(set) var editing: String?
     private var drawn = false
@@ -666,7 +718,19 @@ final class EntryPane: Page {
         }
         scroll = Page.scroller(list)
         super.init(frame: .zero)
+        scroll.contentView.postsBoundsChangedNotifications = true
         list.addSubview(line)
+        list.onPrepare = { [weak self] in self?.prepare($0) ?? $0 }
+        list.onAsk = { [weak self] in
+            guard let self, !self.whole else { return }
+            self.whole = true
+            self.place()
+        }
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.scrolled() }
+        }
+        // Nothing comes between a key and its letter.
+        for box in [first, second] { box.onChange = { [weak self] in self?.makeRest() } }
         for view in [first, second, add, cancel, scroll, none] as [NSView] { addSubview(view) }
         first.field.nextKeyView = second.field
         second.field.nextKeyView = first.field
@@ -693,61 +757,154 @@ final class EntryPane: Page {
 
     func refresh() {
         let preferences = Preferences.shared
-        let entries: [(id: String, name: String, detail: String, says: String)]
+        let old = items
         switch kind {
         case .terms:
-            entries = preferences.terms.map { term in
+            items = preferences.terms.map { term in
                 let heard = term.heard.joined(separator: ", ")
-                return (term.id, term.write, heard, heard.isEmpty ? term.write : "\(term.write). Also heard as \(heard)")
+                return EntryRow.Item(id: term.id, name: term.write, detail: heard, says: heard.isEmpty ? term.write : "\(term.write). Also heard as \(heard)")
             }
         case .snippets:
-            entries = preferences.snippets.map { ($0.id, $0.trigger, Self.oneLine($0.text), "\($0.trigger). \($0.text)") }
+            items = preferences.snippets.map { EntryRow.Item(id: $0.id, name: $0.trigger, detail: Self.oneLine($0.text), says: "\($0.trigger). \($0.text)") }
         }
         // One that is still there keeps its row and travels to its place; a new one arrives; one that went fades.
         let moving = Motion.on && window != nil && drawn
-        var old: [String: EntryRow] = [:]
         var was: [String: CGRect] = [:]
-        for row in rows {
-            old[row.id] = row
+        for row in live.values {
+            spare.updateValue(row, forKey: row.id)?.removeFromSuperview()
             was[row.id] = row.frame
         }
-        rows = entries.map { entry in
-            let row = old.removeValue(forKey: entry.id) ?? {
-                let row = EntryRow(id: entry.id)
-                row.onClick = { [weak self] in self?.edit(entry.id) }
-                row.delete.action = { [weak self] in self?.remove(entry.id) }
-                list.addSubview(row)
-                return row
-            }()
-            row.name.stringValue = entry.name
-            row.detail.stringValue = entry.detail
-            // A word is filed under its first letter, when the dots have one for it.
-            let letter = kind == .terms ? String(entry.name.prefix(1)).uppercased() : ""
-            row.initial = letter.first.map { DotFont.rows($0) != DotFont.rows(" ") } == true ? letter : (kind == .terms ? "·" : "")
-            row.selected = entry.id == editing
-            row.setAccessibilityLabel(entry.says)
-            row.needsLayout = true
-            return row
-        }
-        let gone = !old.isEmpty
-        for row in old.values {
-            if moving { Motion.remove(row) } else { row.removeFromSuperview() }
-        }
-        if moving { Motion.fade(none, shown: rows.isEmpty, over: Motion.smooth) } else { none.isHidden = !rows.isEmpty }
+        live = [:]
+        if moving { Motion.fade(none, shown: items.isEmpty, over: Motion.smooth) } else { none.isHidden = !items.isEmpty }
         add.title = editing == nil ? "Add" : "Save"
         if moving { Motion.fade(cancel, shown: editing != nil) } else { cancel.isHidden = editing == nil }
         needsLayout = true
         drawn = true
         onWord()
-        guard moving else { return }
         layoutSubtreeIfNeeded()
-        for row in rows {
-            if let old = was[row.id] {
-                Motion.travel(row, from: old, after: gone ? 0.05 : 0)
+        for (id, row) in spare {
+            if let index = items.firstIndex(where: { $0.id == id }) {
+                // Still there, and out of sight now: it is seen to go, and put aside later.
+                guard moving else { rest(row); continue }
+                show(row, at: index)
+            } else if moving {
+                Motion.remove(row)
             } else {
-                Motion.enter(row, from: -8, after: was.isEmpty ? 0 : 0.1)
+                row.removeFromSuperview()
             }
         }
+        spare = [:]
+        guard moving else { return }
+        let places = Dictionary(old.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let gone = !Set(places.keys).subtracting(items.map(\.id)).isEmpty
+        for row in live.values {
+            if let index = places[row.id] {
+                // Where it was, also when that was too far off to be seen.
+                let from = was[row.id] ?? CGRect(x: 0, y: Self.lead + CGFloat(index) * EntryRow.height, width: row.frame.width, height: EntryRow.height)
+                Motion.travel(row, from: from, after: gone ? 0.05 : 0)
+            } else {
+                Motion.enter(row, from: -8, after: old.isEmpty ? 0 : 0.1)
+            }
+        }
+    }
+
+    /// How far above and below what is seen rows are kept, and made while nothing else goes on.
+    private var reach: CGFloat { items.count <= Self.few ? list.bounds.height : scroll.contentView.bounds.height }
+
+    /// Which rows lie in a part of the list.
+    private func places(in area: CGRect) -> Range<Int> {
+        guard !whole else { return items.indices }
+        let from = min(max(Int(((area.minY - Self.lead) / EntryRow.height).rounded(.down)), 0), items.count)
+        return from..<min(max(Int(((area.maxY - Self.lead) / EntryRow.height).rounded(.up)), from), items.count)
+    }
+
+    /// Makes ready some of what the Mac asks for: a few rows at a time, which nobody notices.
+    private func prepare(_ wanted: CGRect) -> CGRect {
+        let seen = scroll.contentView.bounds
+        let ready = list.preparedContentRect.intersects(seen) ? list.preparedContentRect.union(seen) : seen
+        let next = wanted.intersection(ready.insetBy(dx: 0, dy: -4 * EntryRow.height)).intersection(seen.insetBy(dx: 0, dy: -reach)).union(seen)
+        place(in: next)
+        return next
+    }
+
+    /// Makes the rows that can be seen, or are about to be, and puts aside the ones far from there.
+    private func place(in coming: CGRect? = nil) {
+        // A little more than can be seen, and all that was made ready round it.
+        var area = scroll.contentView.bounds.insetBy(dx: 0, dy: -2 * EntryRow.height)
+        let near = area.insetBy(dx: 0, dy: -reach)
+        let ready = coming ?? list.preparedContentRect
+        if ready.intersects(area) { area = area.union(ready) }
+        let (seen, kept) = (places(in: area), places(in: near.union(area)))
+        for (index, row) in live where !kept.contains(index) {
+            // One on its way out of sight gets there first.
+            guard row.layer?.animation(forKey: "carry.position") == nil else { continue }
+            live[index] = nil
+            rest(row)
+        }
+        for index in kept {
+            let row = live[index] ?? spare.removeValue(forKey: items[index].id)
+            guard row != nil || seen.contains(index) else { continue }
+            show(row ?? idle.popLast() ?? make(), at: index)
+        }
+    }
+
+    private func scrolled() {
+        // With every row there, there is nothing to do.
+        guard live.count < items.count else { return }
+        place()
+        makeRest()
+    }
+
+    /// Goes on with the rows that are still to be made once the page has been left alone for a moment: not while it is
+    /// scrolled, resized or typed in.
+    private func makeRest(after seconds: TimeInterval = 0.1) {
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(makeNext), object: nil)
+        guard live.count < items.count else { return }
+        perform(#selector(makeNext), with: nil, afterDelay: seconds, inModes: [.default])
+    }
+
+    /// Makes one of the rows next to the ones that are there, the nearest first, and then the next: one at a time, so
+    /// that whatever else comes up does not wait.
+    @objc private func makeNext() {
+        guard !isHidden, window?.isVisible == true else { return }
+        let seen = scroll.contentView.bounds
+        let middle = Int((seen.midY - Self.lead) / EntryRow.height)
+        let missing = places(in: seen.insetBy(dx: 0, dy: -reach)).filter { live[$0] == nil }
+        guard let next = missing.min(by: { abs($0 - middle) < abs($1 - middle) }) else { return }
+        let row = idle.popLast() ?? make()
+        show(row, at: next)
+        // Drawn now, and not when it comes into sight.
+        row.layoutSubtreeIfNeeded()
+        row.displayIfNeeded()
+        makeRest(after: 0)
+    }
+
+    private func show(_ row: EntryRow, at index: Int) {
+        row.frame = CGRect(x: 0, y: Self.lead + CGFloat(index) * EntryRow.height, width: list.bounds.width, height: EntryRow.height)
+        guard live[index] == nil else { return }
+        live[index] = row
+        let item = items[index]
+        // A word is filed under its first letter, when the dots have one for it.
+        let letter = kind == .terms ? String(item.name.prefix(1)).uppercased() : ""
+        let known = letter.first.map { DotFont.rows($0) != DotFont.rows(" ") } == true
+        row.set(item, initial: known ? letter : (kind == .terms ? "·" : ""), selected: item.id == editing)
+        row.isHidden = false
+    }
+
+    /// Puts a row that went out of sight aside. One the pointer is on is let go of.
+    private func rest(_ row: EntryRow) {
+        guard !row.hovering else { return row.removeFromSuperview() }
+        row.layer?.removeAllAnimations()
+        row.isHidden = true
+        idle.append(row)
+    }
+
+    private func make() -> EntryRow {
+        let row = EntryRow()
+        row.onClick = { [weak self, weak row] in if let row { self?.edit(row.id) } }
+        row.delete.action = { [weak self, weak row] in if let row { self?.remove(row.id) } }
+        list.addSubview(row)
+        return row
     }
 
     /// Puts one into the fields to be changed.
@@ -851,14 +1008,12 @@ final class EntryPane: Page {
         second.frame = CGRect(x: from, y: y, width: max(end - from, 60), height: kind == .terms ? FieldBox.height : strip - 24)
         none.frame = CGRect(x: Look.column, y: top + 24, width: max(right - Look.column, 0), height: 18)
         scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0))
-        let lead: CGFloat = 10
-        for (index, row) in rows.enumerated() {
-            row.frame = CGRect(x: 0, y: lead + CGFloat(index) * EntryRow.height, width: bounds.width, height: EntryRow.height)
-        }
-        let under = lead + CGFloat(rows.count) * EntryRow.height
+        let under = Self.lead + CGFloat(items.count) * EntryRow.height
         // How they are used, under the last of them.
-        line.frame = CGRect(x: Look.column, y: rows.isEmpty ? 52 : under + 14, width: max(right - Look.column, 0), height: 16)
+        line.frame = CGRect(x: Look.column, y: items.isEmpty ? 52 : under + 14, width: max(right - Look.column, 0), height: 16)
         list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(under + 46, scroll.frame.height))
+        place()
+        makeRest()
     }
 }
 

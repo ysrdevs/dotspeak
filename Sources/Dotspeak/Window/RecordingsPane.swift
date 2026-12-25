@@ -179,6 +179,14 @@ final class WorkRow: FlippedView {
     }
 }
 
+/// The day it is, as the Mac counts days: what "Today", "Yesterday" and a time in words are said from.
+struct Today: Equatable {
+    let start: Date
+    let calendar = Calendar.current
+
+    init(_ now: Date) { start = calendar.startOfDay(for: now) }
+}
+
 /// One recording in the list: when, how it begins, and which file it was.
 @MainActor
 final class RecordingRow: HoverView {
@@ -192,6 +200,7 @@ final class RecordingRow: HoverView {
     let delete = RoundButton(symbol: "trash", help: "Delete")
     private let rule = Make.rule()
     private(set) var recording: Recording?
+    private var today: Today?
     var onOpen: (Recording) -> Void = { _ in }
     var onMenu: (Recording, NSEvent, NSView) -> Void = { _, _, _ in }
 
@@ -233,8 +242,9 @@ final class RecordingRow: HoverView {
     }
 
     func set(_ recording: Recording, now: Date) {
-        guard recording != self.recording else { return }
-        self.recording = recording
+        let today = Today(now)
+        guard recording != self.recording || today != self.today else { return }
+        (self.recording, self.today) = (recording, today)
         time.stringValue = Words.time(recording.date)
         // Its beginning is enough to know it by.
         text.stringValue = String(recording.text.prefix(400)).replacingOccurrences(of: "\n\n", with: " ¶ ")
@@ -297,7 +307,15 @@ final class RecordingsPane: Page {
     let how = Make.label("Drop a sound file or a video anywhere on this window.", size: 13, color: Look.secondary)
     private(set) var rows: [RecordingRow] = []
     private var plan = HistoryPane.Plan()
-    private var heads: [NSTextField] = []
+    private(set) var heads: [NSTextField] = []
+
+    /// All that the list says, and whether one being written heads it.
+    private struct Listed: Equatable {
+        var entries: [Recording]
+        var busy: Bool
+        var today: Today
+    }
+    private var listed: Listed?
 
     override var word: String { "DROP A FILE" }
 
@@ -325,8 +343,13 @@ final class RecordingsPane: Page {
         let entries = recordings.entries
         let empty = entries.isEmpty
         let busy = card.face.working
-        working.isHidden = !busy
         if busy { working.set(card.face) }
+        // Told of every step of one being written, which changes the strip and its row and nothing else: the list
+        // is made again only when it has something else to say.
+        let now = Listed(entries: entries, busy: busy, today: Today(HistoryPane.now()))
+        guard now != listed else { return }
+        listed = now
+        working.isHidden = !busy
         clear.isHidden = empty
         scroll.isHidden = empty && !busy
         none.isHidden = !empty || busy

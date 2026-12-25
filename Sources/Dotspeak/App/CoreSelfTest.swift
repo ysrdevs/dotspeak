@@ -1184,6 +1184,65 @@ enum CoreSelfTest {
         check(HomeHead.stats(words: 95, speed: 71) == ("95 words", "71 a minute") && HomeHead.stats(words: 0, speed: nil).speed == "Dictated", "home: the card says how much was dictated and how fast")
     }
 
+    // MARK: The recordings page
+
+    /// The page while one is being written: a step changes the strip and its row alone, and whatever else the
+    /// list says is never left as it was.
+    private static func written(_ page: RecordingsPane, _ window: MainWindow) {
+        let store = Recordings.shared
+        let file = App.home.appendingPathComponent("recordings.json")
+        func step(_ share: Double) { store.pretend(Recordings.Work(name: "Standup.m4a", share: share)) }
+        func days() -> [String] { page.heads.map(\.stringValue) }
+        step(0.1)
+        let (heads, rows) = (page.heads, page.rows)
+        for share in [0.2, 0.3, 0.4] { step(share) }
+        NotificationCenter.default.post(name: Models.changed, object: nil)
+        check(page.heads.elementsEqual(heads, by: ===) && page.rows.elementsEqual(rows, by: ===) && days() == ["TODAY", "YESTERDAY"] && page.working.detail.stringValue == "Writing it down: 40 %" && page.working.bar.share == 0.4,
+              "recordings page: a step of the one being written moves its row on, and the list is not made again")
+
+        HistoryPane.now = { Demo.clock.addingTimeInterval(24 * 3600) }
+        step(0.5)
+        check(days().first == "YESTERDAY" && !days().contains("TODAY") && page.rows[0].toolTip?.hasPrefix("Yesterday · ") == true, "recordings page: when the day turns at midnight, the next step says so")
+        HistoryPane.now = { Demo.clock }
+        step(0.5)
+        check(days() == ["TODAY", "YESTERDAY"] && page.rows[0].toolTip?.hasPrefix(Words.time(store.entries[0].date)) == true, "recordings page: and a time in words goes with the day")
+        // Half a day away, so that the time is another one wherever this runs.
+        let zone = NSTimeZone.default
+        let hour = page.rows[0].time.stringValue
+        NSTimeZone.default = TimeZone(secondsFromGMT: zone.secondsFromGMT() + (zone.secondsFromGMT() > 0 ? -11 : 11) * 3600)!
+        step(0.55)
+        check(page.rows[0].time.stringValue != hour && page.rows[0].time.stringValue == Words.time(store.entries[0].date), "recordings page: another time zone changes the times at the next step")
+        NSTimeZone.default = zone
+        step(0.55)
+
+        // The same recordings with another name for one, read from their file as they would be.
+        let before = store.entries
+        var renamed = before
+        renamed[1].name = "Another name.m4a"
+        try? JSONEncoder().encode(renamed).write(to: file)
+        store.load()
+        step(0.6)
+        check(page.rows[1].recording == renamed[1] && page.rows[1].meta.stringValue.hasPrefix("Another name.m4a") && page.rows[1] === rows[1], "recordings page: one changed in its place is shown as it is now")
+
+        window.show(.dictionary)
+        store.remove(before[1].id)
+        step(0.7)
+        window.show(.recordings)
+        check(page.rows.map { $0.recording?.id } == [before[0].id, before[2].id] && page.working.detail.stringValue == "Writing it down: 70 %", "recordings page: one deleted while another page was in front is gone when it is opened again")
+        store.remove(before[0].id)
+        store.add(before[0])
+        step(0.8)
+        check(page.rows.map { $0.recording?.id } == [before[0].id, before[2].id] && page.heads.count == 2 && page.facts.number == "2", "recordings page: and one that goes or comes between two steps is seen at once")
+        store.clear()
+        step(0.9)
+        check(page.rows.isEmpty && page.heads.isEmpty && page.clear.isHidden && !page.working.isHidden && page.none.isHidden, "recordings page: cleared while one is written, the list has that one alone")
+        window.show(.dictionary)
+        store.pretend(nil)
+        window.show(.recordings)
+        check(page.working.isHidden && !page.none.isHidden, "recordings page: and when it is done without a word, nothing")
+        Demo.fillRecordings()
+    }
+
     // MARK: Recordings
 
     /// What can be checked with no model on this Mac: what is taken, what is kept of it, and what the page
@@ -1342,6 +1401,7 @@ enum CoreSelfTest {
         check(!page.working.isHidden && page.working.name.stringValue == "Standup.m4a" && page.working.detail.stringValue == "Writing it down: 42 %" && !page.card.other.isHidden && page.card.other.title == "Stop" && page.card.choose.isHidden, "recordings page: the one being written heads the list, and the button stops it")
         Recordings.shared.pretend(nil)
         check(page.card.face.title == "Drop a recording or a video here" && page.working.isHidden && !page.card.choose.isHidden, "recordings page: and goes back when it is done")
+        written(page, window)
 
         let reader = RecordingWindow.shared
         page.rows[0].onOpen(Recordings.shared.entries[0])

@@ -286,9 +286,25 @@ final class Recordings {
         let spaced = !Nano.unspaced(transcript.text)
         var text = paragraphs(transcript.passages, spaced: spaced)
         if text.isEmpty { text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let lines = Subtitles.lines(transcript).map { Passage(start: $0.start, end: $0.end, text: Rules.spell($0.text, terms)) }
-        text = Rules.spell(text, terms)
-        let timed = transcript.words.map { Word(text: Rules.spell($0.text, terms), start: $0.start, end: $0.end) }
+        var lines = Subtitles.lines(transcript)
+        var timed = transcript.words
+        let speller = Rules.Speller.of(terms)
+        if !speller.isEmpty {
+            text = speller.spell(text)
+            for index in lines.indices { lines[index].text = speller.spell(lines[index].text) }
+            // The same words come again and again. Known by their bytes: to Swift an "é" is the same however it
+            // is put together, and to a spelling it is not.
+            var known: [[UInt8]: String] = [:]
+            for index in timed.indices {
+                let word = Array(timed[index].text.utf8)
+                if let spelled = known[word] {
+                    timed[index].text = spelled
+                } else {
+                    timed[index].text = speller.spell(timed[index].text)
+                    known[word] = timed[index].text
+                }
+            }
+        }
         return Recording(date: date, name: name, text: text, seconds: transcript.duration, words: Rules.wordCount(text), model: transcript.engine.title, lines: lines, timed: timed)
     }
 

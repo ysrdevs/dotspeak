@@ -10,7 +10,8 @@ import Foundation
 ///
 /// Everything here runs on one queue, the listener's: `hop` brings an answer back to it.
 final class Running: @unchecked Sendable {
-    typealias Write = (_ sound: [Float], _ done: @escaping @Sendable (String?) -> Void) -> Void
+    /// `wanted` may be asked while the sound is being written: once it says no, nobody will read the answer.
+    typealias Write = (_ sound: [Float], _ wanted: @escaping @Sendable () -> Bool, _ done: @escaping @Sendable (String?) -> Void) -> Void
 
     /// How much sound the model takes at once, in samples at 16 kHz.
     let window: Int
@@ -41,7 +42,7 @@ final class Running: @unchecked Sendable {
     /// What the model last wrote of the growing part, and how much of it that was.
     private var glimpse: (from: Int, to: Int, text: String)?
     /// The part of the sound the model is hearing now, for a glimpse.
-    private var flying: (from: Int, to: Int)?
+    private var flying: Flight?
     private var landed: ((String?) -> Void)?
     private var next: TimeInterval = 0
     /// Where the last sound that was not quiet ends.
@@ -61,6 +62,22 @@ final class Running: @unchecked Sendable {
     static let shortest = 4800
     /// Fifteen minutes, like the dictation itself.
     static let most = 16000 * 900
+
+    /// A glimpse on its way. The model asks from a queue of its own whether it is still wanted.
+    private final class Flight: @unchecked Sendable {
+        let from: Int
+        let to: Int
+        private let lock = NSLock()
+        private var off = false
+        var wanted: Bool { lock.withLock { !off } }
+
+        init(from: Int, to: Int) {
+            self.from = from
+            self.to = to
+        }
+
+        func callOff() { lock.withLock { off = true } }
+    }
 
     init(window: Int, write: @escaping Write, hop: @escaping (@escaping @Sendable () -> Void) -> Void, join: @escaping ([String], [Cuts.Part]) -> String,
          ready: @escaping () -> Bool = { true }, clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
@@ -99,7 +116,7 @@ final class Running: @unchecked Sendable {
             cut = end
             glimpse = nil
             asked += 1
-            write(piece) { [self] text in
+            write(piece, { true }) { [self] text in
                 hop { [self] in
                     texts[index] = text
                     if text == nil { failed = true }
@@ -132,9 +149,10 @@ final class Running: @unchecked Sendable {
         }
         let from = cut, to = sound.count
         let began = clock()
-        flying = (from, to)
+        let flight = Flight(from: from, to: to)
+        flying = flight
         asked += 1
-        write(Array(sound[from..<to])) { [self] text in
+        write(Array(sound[from..<to]), { flight.wanted }) { [self] text in
             hop { [self] in
                 flying = nil
                 let took = clock() - began
@@ -187,7 +205,7 @@ final class Running: @unchecked Sendable {
         }
         let hear = { [self] in
             asked += 1
-            write(Array(sound[from...])) { [self] text in hop { end(text) } }
+            write(Array(sound[from...]), { true }) { [self] text in hop { end(text) } }
         }
         if sound.count - from < Self.shortest {
             end("")
@@ -202,6 +220,9 @@ final class Running: @unchecked Sendable {
         } else {
             hear()
         }
+        // A glimpse that is not waited for will be read by nobody. The model breaks it off, and is free for
+        // the text that much sooner. Only a glimpse: a whole part is part of the text.
+        if landed == nil { flying?.callOff() }
     }
 
     /// The dictation is called off.
@@ -210,6 +231,7 @@ final class Running: @unchecked Sendable {
         onShown = nil
         settled = nil
         landed = nil
+        flying?.callOff()
     }
 }
 

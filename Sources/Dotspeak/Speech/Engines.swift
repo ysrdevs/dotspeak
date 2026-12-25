@@ -660,15 +660,20 @@ final class Scribes: @unchecked Sendable {
         }
     }
 
-    /// Writes down a piece of sound at 16 kHz. Nil when the model could not.
-    func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, done: @escaping @Sendable (String?) -> Void) {
+    /// Writes down a piece of sound at 16 kHz. Nil when the model could not, or when it is no longer `wanted`.
+    func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, wanted: @escaping @Sendable () -> Bool = { true },
+               done: @escaping @Sendable (String?) -> Void) {
         work.async { [self] in
+            guard wanted() else {
+                done(nil)
+                return
+            }
             load(engine)
             guard self.engine == engine, let scribe else {
                 done(nil)
                 return
             }
-            done(try? scribe.write(samples, language: language, tidy: tidy))
+            done(try? scribe.write(samples, language: language, tidy: tidy, wanted: wanted))
         }
     }
 }

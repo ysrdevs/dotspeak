@@ -33,7 +33,7 @@ final class Listener: @unchecked Sendable {
     /// Whether a model that is loaded writes a dictation while it is spoken. Its words are then the ones shown.
     nonisolated(unsafe) static var glimpses = App.environment["DOTSPEAK_GLIMPSES"] != "off"
     /// For checks: stands in for the model that writes a piece of sound down.
-    nonisolated(unsafe) static var writer: (@Sendable (_ sound: [Float], _ engine: Engine, _ language: String?, _ tidy: Bool, _ done: @escaping @Sendable (String?) -> Void) -> Void)?
+    nonisolated(unsafe) static var writer: (@Sendable (_ sound: [Float], _ engine: Engine, _ language: String?, _ tidy: Bool, _ wanted: @escaping @Sendable () -> Bool, _ done: @escaping @Sendable (String?) -> Void) -> Void)?
 
     /// The languages speech can be written down in, as locales' names. Filled in a moment after launch.
     nonisolated(unsafe) private(set) static var languages: [String] = []
@@ -128,8 +128,8 @@ final class Listener: @unchecked Sendable {
         self.tidy = tidy
         guard engine != .mac else { return }
         let spoken = spoken
-        let running = Running(window: engine.window, write: { sound, done in
-            if let writer = Self.writer { writer(sound, engine, spoken, tidy, done) } else { Scribes.shared.write(sound, with: engine, language: spoken, tidy: tidy, done: done) }
+        let running = Running(window: engine.window, write: { sound, wanted, done in
+            if let writer = Self.writer { writer(sound, engine, spoken, tidy, wanted, done) } else { Scribes.shared.write(sound, with: engine, language: spoken, tidy: tidy, wanted: wanted, done: done) }
         }, hop: { [queue] body in queue.async(execute: body) }, join: { engine.join($0, $1) }, ready: { Self.writer != nil || Scribes.shared.isReady(engine) })
         // A model that is loaded shows its own words. One that is still loading leaves that to the Mac's
         // recognition, which is there at once, until it has words of its own to show.

@@ -246,6 +246,26 @@ enum EngineSelfTest {
             check(kept(atOnce ?? "-", in: written ?? "") >= 0.95 && kept(written ?? "-", in: atOnce ?? "") >= 0.95, "\(name): written along, the text is what it is written at once")
             check(waited < max(0.25, once * 2 + 0.1), "\(name): and it is there no later than it would be written at the end")
 
+            // A text that is no longer wanted is broken off, and leaves nothing behind for the next one.
+            nonisolated(unsafe) var questions = 0
+            func write(upTo most: Int) async -> String? {
+                questions = 0
+                return await withCheckedContinuation { done in
+                    Scribes.shared.write(spoken, with: engine, language: "en-US", tidy: true, wanted: {
+                        questions += 1
+                        return questions < most
+                    }) { done.resume(returning: $0) }
+                }
+            }
+            let never = await write(upTo: 1)
+            let begun = questions
+            let broken = await write(upTo: 20)
+            let went = questions
+            let after = await write(upTo: .max)
+            // Parakeet is quick, and is only asked before it begins.
+            check(never == nil && begun == 1 && after == atOnce && (engine == .parakeet ? went == 1 && broken == atOnce : went == 20 && broken == nil && questions > 60),
+                  "\(name): a text no longer wanted is not begun, or broken off where it is, and the next is written as ever")
+
             // Left alone for a while the model leaves memory. A dictation begun then loses nothing: the sound
             // is kept from the first moment, and written when the model is back.
             Rest.pace = 0.2

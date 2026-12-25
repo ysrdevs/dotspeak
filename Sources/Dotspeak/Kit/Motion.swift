@@ -220,6 +220,9 @@ enum Motion {
 }
 
 extension CALayer {
+    /// Whether nothing on it moves, nor on anything in it.
+    var isStill: Bool { (animationKeys() ?? []).isEmpty && (sublayers ?? []).allSatisfy(\.isStill) }
+
     /// A size about the layer's own middle, moved down by `dy`, wherever the layer is held from.
     func scaled(_ scale: CGFloat, dy: CGFloat = 0) -> CATransform3D {
         let x = bounds.width * (0.5 - anchorPoint.x)

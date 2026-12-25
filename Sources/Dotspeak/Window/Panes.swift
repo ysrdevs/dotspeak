@@ -151,10 +151,17 @@ final class HistoryRow: HoverView {
     let delete = RoundButton(symbol: "trash", help: "Delete")
     private let rule = Make.rule()
     private(set) var entry: Entry?
+    private var formats: Formats?
     var onMenu: (Entry, NSEvent, NSView) -> Void = { _, _, _ in }
+    /// How many were made in this run. For checks.
+    private(set) static var made = 0
+    /// Whether nothing of what was done with it is left on it: no pointer, no tick, nothing on its way. Only then
+    /// may it show another dictation.
+    var isAtRest: Bool { !hovering && copy.isAtRest && delete.isAtRest && layer?.isStill != false }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        Self.made += 1
         wantsLayer = true
         time.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         app.alignment = .right
@@ -187,8 +194,9 @@ final class HistoryRow: HoverView {
     }
 
     func set(_ entry: Entry) {
-        guard entry != self.entry else { return }
-        self.entry = entry
+        let formats = Formats.now
+        guard entry != self.entry || formats !== self.formats else { return }
+        (self.entry, self.formats) = (entry, formats)
         needsLayout = true
         time.stringValue = Words.time(entry.date)
         text.stringValue = entry.text.replacingOccurrences(of: "\n\n", with: " ¶ ").replacingOccurrences(of: "\n", with: " ↵ ")
@@ -356,6 +364,9 @@ final class HistoryPane: Page {
     private(set) var live: [Int: HistoryRow] = [:]
     /// The rows of a moment ago, by the dictation they show: one that is still there keeps its row.
     private var spare: [String: HistoryRow] = [:]
+    /// Rows that went out of sight, for the dictations that come into it: making one takes far longer than having
+    /// it show something else.
+    private var idle: [HistoryRow] = []
     private var wasEmpty: Bool?
 
     /// Debug: what counts as now, so a picture says the same on any day.
@@ -409,6 +420,8 @@ final class HistoryPane: Page {
             was[id] = row.frame
         }
         live = [:]
+        idle.forEach { $0.removeFromSuperview() }
+        idle = []
         needsLayout = true
         layoutSubtreeIfNeeded()
         place()
@@ -465,12 +478,17 @@ final class HistoryPane: Page {
         }
         clear.frame = CGRect(x: list.bounds.width - Look.edge - clear.fitting, y: lead + 7, width: clear.fitting, height: TextButton.height)
         for index in Array(live.keys) where index >= entries.count || !seen(plan.rows[index], tall) {
-            live[index]?.removeFromSuperview()
-            live[index] = nil
+            guard let row = live.removeValue(forKey: index) else { continue }
+            if row.isAtRest { idle.append(row) } else { row.removeFromSuperview() }
         }
         for index in entries.indices where seen(plan.rows[index], tall) {
             let row = live[index] ?? {
                 if let row = spare.removeValue(forKey: entries[index].id) {
+                    live[index] = row
+                    return row
+                }
+                if let row = idle.popLast() {
+                    row.isHidden = false
                     live[index] = row
                     return row
                 }
@@ -486,6 +504,7 @@ final class HistoryPane: Page {
             row.frame = CGRect(x: 0, y: lead + plan.rows[index], width: list.bounds.width, height: tall)
             row.set(entries[index])
         }
+        for row in idle where !row.isHidden { row.isHidden = true }
     }
 
     func menu(for entry: Entry) -> NSMenu {

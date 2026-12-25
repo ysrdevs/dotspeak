@@ -23,6 +23,7 @@ enum CoreSelfTest {
         polish()
         keyLogic()
         words()
+        formats()
         panel()
         Typist.onPretendPaste = { text in
             pasteCount += 1
@@ -369,6 +370,57 @@ enum CoreSelfTest {
         check(Listener.level(rms: 0) == 0 && Listener.level(rms: 1) == 1 && abs(Listener.level(rms: 0.01) - 0.3) < 0.001, "meter: silence is nothing, a raised voice is full, a quiet word is in between")
         check(Listener.languageName(nil) == "Mac's Language" && !Listener.real, "listener: nothing is listened to in a test run")
         check(HoldKey.fn.keyCode == 63 && HoldKey.rightCommand.bit == 0x10 && HoldKey.none.keyCode == nil, "key: each key has its number and its own bit")
+    }
+
+    /// Times, days and counts are written with formatters that are kept: they say what new ones would, wherever
+    /// the Mac is and whatever its clock.
+    private static func formats() {
+        let now = Demo.clock
+        let calendar = Calendar.current
+        let (region, zone) = (Formats.region, NSTimeZone.default)
+        defer { (Formats.region, NSTimeZone.default) = (region, zone) }
+        /// What a formatter made for this one thing says.
+        func fresh(_ date: Date, _ template: String?) -> String {
+            let formatter = DateFormatter()
+            formatter.locale = Formats.region()
+            formatter.dateStyle = .none
+            formatter.timeStyle = .short
+            if let template { formatter.setLocalizedDateFormatFromTemplate(template) }
+            return formatter.string(from: date)
+        }
+        let first = calendar.date(from: calendar.dateComponents([.year], from: now))!
+        let last = first.addingTimeInterval(-3600)
+        func agree() -> Bool {
+            let number = NumberFormatter()
+            number.locale = Formats.region()
+            number.numberStyle = .decimal
+            return Words.time(now) == fresh(now, nil) && Words.when(now, now: now) == fresh(now, nil)
+                && Words.when(last, now: first.addingTimeInterval(40 * 86400)) == fresh(last, "d MMM y")
+                && Words.when(first, now: first.addingTimeInterval(40 * 86400)) == fresh(first, "d MMM")
+                && Words.count(12345, "word", "words") == "\(number.string(from: 12345)!) words"
+        }
+        check(agree() && Formats.now === Formats.now, "words: the formatters are kept, and say what new ones would")
+        var said: [String] = []
+        for name in ["en_US", "de_DE", "ar_EG", "ja_JP", "en_US@hours=h23", "en_US"] {
+            let before = Formats.now
+            Formats.region = { Locale(identifier: name) }
+            check(agree() && Formats.now !== before && Formats.now === Formats.now, "words: in \(name) they are made again, once")
+            said.append(Words.time(now))
+        }
+        check(said[0] == said[5] && Set(said).count > 2, "words: a time is written the way the region does")
+        var clock = Locale.Components(locale: Locale(identifier: "en_US"))
+        clock.hourCycle = .zeroToTwentyThree
+        let evening = calendar.date(bySettingHour: 21, minute: 41, second: 0, of: now)!
+        check(Words.time(evening).hasPrefix("9:41"), "words: a clock of 12 hours says 9:41 in the evening")
+        Formats.region = { Locale(components: clock) }
+        check(Words.time(evening) == "21:41" && agree(), "words: and one of 24 hours 21:41, in the same region")
+        let here = Words.time(evening)
+        NSTimeZone.default = TimeZone(secondsFromGMT: zone.secondsFromGMT(for: evening) + (zone.secondsFromGMT(for: evening) > 0 ? -5 : 5) * 3600)!
+        check(Words.time(evening) != here && Words.time(evening) == fresh(evening, nil), "words: in another time zone it is another time")
+        NSTimeZone.default = zone
+        check(Words.time(evening) == here, "words: and back home the one it was")
+        let days = [0, 1, 2].map { calendar.date(byAdding: .day, value: $0, to: now)! }
+        check(days.map { Words.day(now, now: $0) } == ["Today", "Yesterday", fresh(now, calendar.isDate(now, equalTo: days[2], toGranularity: .year) ? "d MMM" : "d MMM y")], "words: today is yesterday when the day turns, and its date after that")
     }
 
     // MARK: The small panel
@@ -1463,6 +1515,138 @@ enum CoreSelfTest {
 
     // MARK: The history
 
+    /// The history's rows are used again for other dictations as it is scrolled: each says and looks what one
+    /// made for its dictation alone would.
+    private static func scrolling(_ page: HistoryPane) {
+        let history = History.shared
+        guard let scroll = page.subviews.compactMap({ $0 as? NSScrollView }).first, let list = scroll.documentView else {
+            check(false, "history rows: the page has a list to scroll")
+            return
+        }
+        let (limit, region) = (Preferences.shared.historyLimit, Formats.region)
+        defer {
+            Formats.region = region
+            Preferences.shared.historyLimit = limit
+            history.clear()
+        }
+        let long = Array(repeating: "Ask whether the upgrade can wait until next week.", count: 200).joined(separator: " ")
+        /// Dictations of every kind: long beside short, some in lines, some with no app, some copied.
+        func entry(_ index: Int) -> Entry {
+            let text = index % 7 == 3 ? "\(index). \(long)" : index % 5 == 2 ? "Number \(index),\n\nand a line\nmore" : "Number \(index)"
+            return Entry(date: Demo.clock.addingTimeInterval(-Double(index) * 7000), text: text, heard: text.lowercased(), app: ["Mail", "", "A name of an app that is longer than its place in the row", "Notes"][index % 4], seconds: Double(index % 90), words: Rules.wordCount(text), copied: index % 6 == 1)
+        }
+        /// Written to the file and read, as when the app is opened: one by one would write the file each time.
+        func fill(_ count: Int) {
+            Preferences.shared.historyLimit = 1000
+            history.clear()
+            try? JSONEncoder().encode((0..<count).map(entry)).write(to: App.home.appendingPathComponent("history.json"))
+            history.load()
+            page.refresh()
+            go(0)
+        }
+        func go(_ y: CGFloat) {
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: min(max(y, 0), list.bounds.height - scroll.contentView.bounds.height)))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            page.layoutSubtreeIfNeeded()
+        }
+        func look(_ row: HistoryRow) -> Data? { Capture.image(of: row)?.dataProvider?.data as Data? }
+        /// Every row there is shows its own dictation, in its place, exactly as a new one does; and none is missing.
+        func right(pictures: Bool = false) -> Bool {
+            let seen = scroll.contentView.bounds
+            let wanted = history.entries.indices.filter { page.plan.rows[$0] + HistoryPane.Plan.lead + HistoryRow.height > seen.minY && page.plan.rows[$0] + HistoryPane.Plan.lead < seen.maxY }
+            let shown = list.subviews.compactMap { $0 as? HistoryRow }.filter { !$0.isHidden }
+            guard wanted.allSatisfy({ page.live[$0] != nil }), shown.count == page.live.count, shown.allSatisfy({ row in page.live.values.contains { $0 === row } }) else { return false }
+            return page.live.allSatisfy { index, row in
+                let new = HistoryRow()
+                list.addSubview(new)
+                defer { new.removeFromSuperview() }
+                new.frame = row.frame
+                new.set(history.entries[index])
+                new.layoutSubtreeIfNeeded()
+                row.layoutSubtreeIfNeeded()
+                return row.entry == history.entries[index] && row.frame.minY == page.plan.rows[index] + HistoryPane.Plan.lead
+                    && [row.time, row.text, row.app].map(\.stringValue) == [new.time, new.text, new.app].map(\.stringValue)
+                    && row.toolTip == new.toolTip && row.accessibilityLabel() == new.accessibilityLabel()
+                    && row.subviews.map(\.frame) == new.subviews.map(\.frame) && row.subviews.map(\.isHidden) == new.subviews.map(\.isHidden)
+                    && row.isAtRest && (!pictures || look(row) == look(new) && look(row) != nil)
+            }
+        }
+
+        fill(1000)
+        check(right(pictures: true), "history rows: a thousand dictations, and the ones in sight are right")
+        let most = page.live.count + 6
+        var made = HistoryRow.made, fine = true, steps = 0
+        for y in stride(from: 0, through: list.bounds.height, by: 200) {
+            go(y)
+            steps += 1
+        }
+        check(HistoryRow.made - made <= most && steps > 150, "history rows: scrolled from end to end, no more are made than fit in sight")
+        for y in [30000, 30020, 30111, 12, 0, 41000, 700, 0] as [CGFloat] {
+            go(y)
+            fine = fine && right(pictures: true)
+        }
+        check(fine, "history rows: there and back, slowly and in leaps, each looks as a new one does")
+        made = HistoryRow.made
+        for y in stride(from: 5000, to: 6000, by: 20) { go(CGFloat(y)) }
+        check(HistoryRow.made - made <= 6 && right(), "history rows: slowly too, hardly any is made")
+
+        // What was going on with a row stays with its dictation, and is not seen on another.
+        func used(_ what: String, _ use: (HistoryRow) -> Void) {
+            go(5000)
+            guard let index = page.live.keys.sorted().dropFirst(4).first, let row = page.live[index] else { return check(false, "history rows: \(what)") }
+            use(row)
+            go(9000)
+            let gone = !page.live.values.contains { $0 === row } && row.superview == nil
+            let others = right(pictures: true)
+            go(5000)
+            check(gone && others && right(pictures: true), "history rows: \(what) is not carried to another dictation")
+        }
+        let event = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        let press = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        used("the pointer") { $0.mouseEntered(with: event) }
+        used("the pointer on a button") { $0.copy.mouseEntered(with: event) }
+        used("a button held down") { $0.delete.mouseDown(with: press) }
+        used("the tick of a copy") { $0.copy.action?() }
+        used("a motion") { row in
+            let move = CABasicAnimation(keyPath: "opacity")
+            (move.fromValue, move.toValue, move.duration) = (0, 1, 60)
+            row.app.layer?.add(move, forKey: "fade")
+        }
+
+        // A row's buttons and its menu are for the dictation it shows now.
+        go(20000)
+        var index = page.live.keys.sorted()[5]
+        page.live[index]?.copy.action?()
+        check(Typist.board.string(forType: .string) == history.entries[index].text, "history rows: a row's button copies the dictation it shows")
+        var before = history.entries
+        page.live[index]?.delete.action?()
+        before.remove(at: index)
+        check(history.entries == before && right(pictures: true), "history rows: and its other one deletes that one, with the list scrolled down")
+        history.add(entry(2000))
+        check(history.entries.count == 1000 && right(pictures: true), "history rows: one that comes while the list is scrolled down moves the rest on")
+        go(0)
+        check(right(pictures: true) && page.live[0]?.entry?.text == entry(2000).text, "history rows: and heads the list at its top")
+        index = page.live.keys.sorted()[2]
+        history.replace(history.entries[index].id, text: long)
+        check(page.live[index]?.text.stringValue == long && right(pictures: true), "history rows: one put right is shown as it is now")
+        Formats.region = { Locale(identifier: "de_DE") }
+        go(20)
+        check(right(pictures: true), "history rows: in another region the times in sight change with the next step")
+        Formats.region = region
+        go(list.bounds.height)
+        Preferences.shared.historyLimit = 50
+        history.trim()
+        check(history.entries.count == 50 && right(pictures: true), "history rows: scrolled to the end when only the newest fifty are kept, the list is right")
+
+        fill(1)
+        check(page.live.count == 1 && right(pictures: true), "history rows: one alone")
+        go(500)
+        go(0)
+        check(page.live.count == 1 && right(), "history rows: with nowhere to scroll to it stays")
+        history.clear()
+        check(page.live.isEmpty && !list.subviews.contains { $0 is HistoryRow }, "history rows: nothing kept leaves no row, in sight or out of it")
+    }
+
     private static func history() {
         let history = History.shared
         history.clear()
@@ -1636,6 +1820,7 @@ enum CoreSelfTest {
         check(History.shared.entries.count == 8 && root.history.live[0]?.text.stringValue == Demo.said[1].text, "history page: its other button deletes it")
         root.history.confirmClear()
         check(History.shared.entries.isEmpty && root.history.live.isEmpty && root.history.clear.isHidden, "history page: clearing leaves nothing")
+        scrolling(root.history)
 
         Demo.fillRecordings()
         DropHead.pretendedWriter = .nano

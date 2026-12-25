@@ -281,6 +281,25 @@ enum EngineSelfTest {
             check(whole2 == atOnce && !Rest.resting && Scribes.shared.loaded == engine, "\(name): a dictation begun the moment the key goes down is written whole, from its first word")
             Rest.untouched = touched
 
+            if engine == .parakeet {
+                // Made ready for its chip once, it is ready again in a moment. More than one try: on a busy Mac
+                // the moment can pass, and then it rightly begins on the processor.
+                _ = try? Parakeet(folder: folder, units: .cpuAndNeuralEngine)
+                var stays = false, same = false
+                for _ in 0..<5 where !(stays && same) {
+                    Scribes.shared.forget()
+                    let fresh = try? await Transcriber.write(whole, with: engine, language: "en", tidy: true, timed: true)
+                    let one = await Scribes.shared.scribe(for: engine)
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    let later = await Scribes.shared.scribe(for: engine)
+                    let warm = try? await Transcriber.write(whole, with: engine, language: "en", tidy: true, timed: true)
+                    stays = one != nil && one === later
+                    same = fresh != nil && fresh?.text == warm?.text && fresh?.words == warm?.words
+                }
+                check(stays, "\(name): loaded again, it begins with the quick copy and stays with it")
+                check(same, "\(name): so a recording begun with nothing in memory is written to the letter as it is later")
+            }
+
             if engine.wantsWordFiles, Models.shared.canFetchWordFiles {
                 // What times its words is fetched apart from it, and only when asked for.
                 check(!engine.timesWords && !Models.shared.hasWordFiles, "\(name): it times no words until the files for that are fetched")

@@ -527,6 +527,10 @@ final class Scribes: @unchecked Sendable {
     private var scribe: Scribe?
     private let lock = NSLock()
     private var ready: Engine?
+    /// For checks: stands in for loading a model.
+    private let maker: ((_ engine: Engine, _ fast: Bool) throws -> Scribe?)?
+
+    init(maker: ((_ engine: Engine, _ fast: Bool) throws -> Scribe?)? = nil) { self.maker = maker }
 
     /// The engine that writes the next dictation: the chosen one when its files are here and it knows the
     /// language, and the Mac's own otherwise.
@@ -544,6 +548,7 @@ final class Scribes: @unchecked Sendable {
     }
 
     private func make(_ engine: Engine, fast: Bool) throws -> Scribe? {
+        if let maker { return try maker(engine, fast) }
         let folder = Models.folder(engine)
         switch engine {
         case .mac: return nil
@@ -552,10 +557,14 @@ final class Scribes: @unchecked Sendable {
         }
     }
 
-    /// Parakeet takes several seconds to be made ready for the chip it is quickest on, every time, so it
-    /// starts on the processor. Cohere's models are ready for the graphics processor in a moment, and a
+    /// The first time, macOS takes several seconds to make Parakeet ready for the chip it is quickest on, so
+    /// it can start on the processor. Cohere's models are ready for the graphics processor in a moment, and a
     /// second copy for the processor would only cost time and room.
     private func startsSlow(_ engine: Engine) -> Bool { engine == .parakeet }
+
+    /// How long the quick copy is waited for, in seconds, before the one on the processor is used. A dictation
+    /// first asks for the model when half a second has been said, so up to there waiting costs it nothing.
+    static let patience = 0.5
 
     private func load(_ wanted: Engine) {
         guard engine != wanted else { return }
@@ -572,18 +581,32 @@ final class Scribes: @unchecked Sendable {
             lock.unlock()
             return
         }
-        // On the processor first, which takes about a second: the model can be used at once. Getting it ready
-        // for the chip made for this work takes several seconds more, and it takes over when it is.
-        guard let first = try? make(wanted, fast: false) else { return }
-        scribe = first
+        // The copy for the processor is there at once, or in about a second the first time, and nothing of it is
+        // read before it is used. The quick one takes a tenth of a second when macOS has made it ready before,
+        // and is then the one to begin with: a recording stays with the copy it began with, and the two write
+        // their full stops and commas a shade differently.
+        let began = DispatchTime.now()
+        let first = try? make(wanted, fast: false)
+        nonisolated(unsafe) var better: Scribe?
+        let quick = DispatchWorkItem { [self] in better = try? make(wanted, fast: true) }
+        slow.async(execute: quick)
+        let inTime = quick.wait(timeout: began + Self.patience) == .success ? better : nil
+        guard let now = inTime ?? first else { return }
+        scribe = now
         engine = wanted
         lock.lock()
         ready = wanted
         lock.unlock()
+        // Once through, so that the first dictation does not pay for it.
+        let silence = [Float](repeating: 0, count: 16000)
+        if inTime != nil {
+            work.async { _ = try? now.write(silence, language: "en-US", tidy: false) }
+            return
+        }
+        // It was not in time: it takes over when it is ready.
         slow.async { [self] in
-            guard let better = try? make(wanted, fast: true) else { return }
-            // Once through, so that the first dictation does not pay for it.
-            _ = try? better.write([Float](repeating: 0, count: 16000), language: "en-US", tidy: false)
+            guard let better else { return }
+            _ = try? better.write(silence, language: "en-US", tidy: false)
             work.async { [self] in
                 if engine == wanted { scribe = better }
             }

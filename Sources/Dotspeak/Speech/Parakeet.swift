@@ -227,8 +227,11 @@ final class Parakeet: Scribe {
     var timesWords: Bool { true }
 
     /// Choosing the pieces is done on the processor, a moment of the sound at a time: there are cores for
-    /// several stretches at once.
-    var atOnce: Int { Nano.streams }
+    /// several stretches at once. Debug: DOTSPEAK_AT_ONCE=<n>.
+    var atOnce: Int {
+        if let asked = App.environment["DOTSPEAK_AT_ONCE"].flatMap({ Int($0) }) { return max(asked, 1) }
+        return Nano.streams
+    }
 
     private func borrow() throws -> (predictor: MLModel, joint: MLModel) {
         lending.lock()

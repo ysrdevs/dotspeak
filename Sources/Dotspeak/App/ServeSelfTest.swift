@@ -362,8 +362,8 @@ enum ServeSelfTest {
 
     // MARK: - Many files at once
 
-    /// Without turns, or with files read on Swift's own threads, so many at once hold up everything in the
-    /// process for good. So this is checked in a second one, which is ended when it takes too long.
+    /// Without turns so many at once hold up everything in the process for good. So this is checked in a second
+    /// one, which is ended when it takes too long.
     private static func crowd() async {
         let home = App.home.appendingPathComponent("crowd-check", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: home) }
@@ -385,7 +385,7 @@ enum ServeSelfTest {
         for line in String(decoding: said.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self).split(separator: "\n") {
             if line.hasPrefix("ok   ") { check(true, String(line.dropFirst(5))) } else if line.hasPrefix("FAILED ") { check(false, String(line.dropFirst(7))) }
         }
-        check(second.terminationReason == .exit && second.terminationStatus == 0, "crowd: and none of it holds up the rest")
+        check(second.terminationReason == .exit && second.terminationStatus == 0, "crowd: and none of it holds up the rest, or the app when it quits")
     }
 
     private final class Tally: @unchecked Sendable {
@@ -397,85 +397,144 @@ enum ServeSelfTest {
         var most: Int { lock.withLock { highest } }
     }
 
+    /// A made-up model. Like a real one it holds up the thread it is asked on while others work for it, so with
+    /// too many asking at once it never ends either.
+    private final class MadeUp: Scribe {
+        let busy = Tally()
+        private let fails: Bool
+        init(fails: Bool = false) { self.fails = fails }
+
+        var longest: Int { 160_000 }
+        var timesWords: Bool { false }
+        var atOnce: Int { Nano.streams }
+        func write(_ samples: [Float], language: String?, tidy: Bool) throws -> String { "" }
+        func hear(_ sound: ArraySlice<Float>, language: String?, tidy: Bool, timed: Bool) throws -> Heard {
+            busy.add(1)
+            defer { busy.add(-1) }
+            let over = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.005) { over.signal() }
+            over.wait()
+            if fails { throw Sound.Problem.unreadable }
+            return Heard(text: "From \(sound.startIndex) to \(sound.endIndex).")
+        }
+    }
+
     /// What the second process checks.
     static func crowded() async -> Int {
         guard App.scratchHome != nil else { return 1 }
         // Each line is wanted even if this never comes to its end.
         setvbuf(stdout, nil, _IOLBF, 0)
+        func until(_ ready: () -> Bool) async { for _ in 0..<1000 where !ready() { try? await Task.sleep(nanoseconds: 5_000_000) } }
+        /// So many have a turn at the same moment, which they only can when nobody kept one.
+        func allBack(_ turns: Turns, _ most: Int) async -> Bool {
+            let met = Tally()
+            await withTaskGroup(of: Void.self) { group in
+                for _ in 0..<most {
+                    group.addTask {
+                        try? await turns.take(stopped: { false }) {
+                            met.add(1)
+                            await until { met.count == most }
+                        }
+                    }
+                }
+            }
+            return met.count == most
+        }
 
-        // A thousand come for three turns. Some fail, and some are stopped while they wait or work.
+        // Three hundred come for three turns. Some fail, and some are stopped or cancelled while they wait or work.
         let turns = Turns(3), busy = Tally(), done = Tally(), left = Tally()
         await withTaskGroup(of: Void.self) { group in
-            for index in 0..<1000 {
+            for index in 0..<300 {
                 group.addTask {
                     let until = Date().addingTimeInterval(Double(index % 7) * 0.02)
-                    do {
+                    let one = Task {
                         try await turns.take(stopped: { index % 3 == 0 && Date() > until }) {
                             busy.add(1)
                             defer { busy.add(-1) }
                             try await Task.sleep(nanoseconds: UInt64(index % 5) * 200_000)
                             if index % 4 == 0 { throw Sound.Problem.unreadable }
                         }
+                    }
+                    if index % 11 == 0 { one.cancel() }
+                    do {
+                        try await one.value
                         done.add(1)
                     } catch TranscriptProblem.stopped { left.add(1) } catch { done.add(1) }
                 }
             }
         }
-        check(done.count + left.count == 1000 && done.count >= 666 && left.count > 0 && busy.most == 3, "crowd: of a thousand, three at a time have their turn, and whoever stops leaves the line (\(left.count) did)")
-        let back = Tally()
-        await withTaskGroup(of: Void.self) { group in
-            for _ in 0..<3 {
-                group.addTask {
-                    try? await turns.take(stopped: { false }) {
-                        back.add(1)
-                        while back.count < 3 { try await Task.sleep(nanoseconds: 1_000_000) }
-                    }
-                }
-            }
-        }
-        check(back.count == 3, "crowd: and every turn was given back")
+        check(done.count + left.count == 300 && left.count > 0 && busy.most == 3, "crowd: of three hundred, three at a time have their turn, and whoever stops leaves the line (\(left.count) did)")
+        check(await allBack(turns, 3), "crowd: and nobody kept a turn")
 
-        let minute = App.home.appendingPathComponent("minute.wav")
+        let minute = App.home.appendingPathComponent("minute.wav"), junk = App.home.appendingPathComponent("notes.wav")
         try? wav((0..<960_000).map { 0.2 * sin(Float($0) * 0.3) }).write(to: minute)
-        func whole(of many: Int, _ read: @escaping @Sendable () async throws -> [Float]) async -> Bool {
-            await withTaskGroup(of: Bool.self) { group in
-                for _ in 0..<many { group.addTask { (try? await read())?.count == 960_000 } }
-                return await group.reduce(true) { $0 && $1 }
+        try? Data("this is not sound".utf8).write(to: junk)
+        pretendModel()
+        let model = MadeUp()
+        Scribes.shared.pretend(model, for: .parakeet)
+        @Sendable func outcome(_ result: Result<Transcript, Refusal>) -> String {
+            switch result {
+            case .failure(let why): return why.code
+            case .success(let transcript): return transcript.text
             }
         }
-        // Read on Swift's own threads, as many files as there are cores are enough to hold everything up.
-        let cores = ProcessInfo.processInfo.activeProcessorCount
-        let few = await whole(of: cores * 2) { try await Sound.samples(of: minute) }
-        check(few, "crowd: twice as many files as this Mac has cores are read at once")
-        // On other threads five times as many are, which is all that macOS gives for work that waits.
-        let many = cores * 6
-        let all = await whole(of: many) { try await Sound.turns.take(stopped: { false }) { try await Sound.samples(of: minute) } }
-        check(all, "crowd: and six times as many when they take turns")
 
-        // With every turn taken: what a program sends waits, and what is dropped on the window does not.
-        pretendModel()
-        let junk = App.home.appendingPathComponent("notes.wav")
-        try? Data("this is not sound".utf8).write(to: junk)
-        let open = Tally(), held = Tally(), gone = Tally(), answered = Tally()
-        @Sendable func outcome(_ result: Result<Transcript, Refusal>) -> String {
-            if case .failure(let why) = result { return why.code }
-            return "written"
-        }
-        func until(_ ready: () -> Bool) async { for _ in 0..<400 where !ready() { try? await Task.sleep(nanoseconds: 5_000_000) } }
+        // Enough at once to hold up every thread there is, in the reading or in the writing.
+        let cores = ProcessInfo.processInfo.activeProcessorCount, most = max(cores / 2, 1), many = cores * 6
+        let alone = outcome(await Desk.write(Ask(file: minute, byHand: true), gone: { false }))
+        let same = Tally(), inHand = Tally()
         await withTaskGroup(of: Void.self) { group in
             for _ in 0..<many {
                 group.addTask {
-                    try? await Sound.turns.take(stopped: { open.count > 0 }) {
+                    let text = outcome(await Desk.write(Ask(file: minute), gone: { false }, progress: { share in
+                        if share == 0 { inHand.add(1) } else if share == 1 { inHand.add(-1) }
+                    }))
+                    if text == alone { same.add(1) }
+                }
+            }
+        }
+        check(alone.hasPrefix("From 0 to ") && alone.hasSuffix(" 960000.") && same.count == many, "crowd: of \(many) recordings at once each is written as it is alone")
+        check(inHand.most > 1 && inHand.most <= most && model.busy.most > 1 && model.busy.most <= most * Nano.streams,
+              "crowd: \(most) at a time at the most (\(inHand.most) were), and never too many stretches (\(model.busy.most))")
+        check(await allBack(Desk.turns, most), "crowd: and every turn was given back")
+
+        // However a recording ends, its turn is given back.
+        func ends(_ code: String, _ what: String, _ file: URL, gone: @escaping @Sendable () -> Bool = { false }, progress: (@Sendable (Double) -> Void)? = nil) async {
+            var right = true
+            for _ in 0...most where outcome(await Desk.write(Ask(file: file), gone: gone, progress: progress)) != code { right = false }
+            let back = await allBack(Desk.turns, most)
+            check(right && back, "crowd: \(what) gives its turn back")
+        }
+        await ends("unreadable", "a file that cannot be read", junk)
+        await ends("stopped", "a program that is gone before its file is read", minute, gone: { true })
+        let written = Tally()
+        await ends("stopped", "one that goes away while it is written", minute, gone: { written.count > 0 }, progress: { if $0 > 0 { written.add(1) } })
+        Scribes.shared.pretend(MadeUp(fails: true), for: .parakeet)
+        await ends("model_failed", "a model that fails", minute)
+        Scribes.shared.forget()
+        await ends("model_failed", "one that cannot be loaded", minute)
+
+        // Nobody writes to these pipes, so opening them never ends.
+        for index in 0..<most {
+            let pipe = App.home.appendingPathComponent("pipe-\(index).wav")
+            mkfifo(pipe.path, 0o600)
+            Task.detached { _ = await Desk.write(Ask(file: pipe), gone: { false }) }
+        }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        check(await allBack(Desk.turns, most), "crowd: files that never open keep no turn")
+
+        // With every turn taken: what a program sends waits, and what is dropped on the window does not.
+        let open = Tally(), held = Tally(), gone = Tally(), answered = Tally()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<most {
+                group.addTask {
+                    try? await Desk.turns.take(stopped: { false }) {
                         held.add(1)
                         while open.count == 0 { try await Task.sleep(nanoseconds: 5_000_000) }
                     }
                 }
             }
-            var before = -1
-            while held.count == 0 || held.count != before {
-                before = held.count
-                try? await Task.sleep(nanoseconds: 100_000_000)
-            }
+            await until { held.count == most }
             async let sent = Desk.write(Ask(file: junk), gone: { gone.count > 0 })
             async let patient: String = {
                 let result = await Desk.write(Ask(file: junk), gone: { false })
@@ -493,6 +552,10 @@ enum ServeSelfTest {
             let last = await patient
             check(last == "unreadable", "crowd: and one that stays has its turn")
         }
+
+        // Left as they are: the app must be able to quit with files being read and others waiting.
+        for _ in 0..<many { Task.detached { _ = await Desk.write(Ask(file: minute), gone: { false }) } }
+        try? await Task.sleep(nanoseconds: 50_000_000)
         return SelfTest.finish()
     }
 

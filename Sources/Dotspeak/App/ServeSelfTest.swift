@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import Network
 
 /// A check of the door for other programs: who is let in, and what comes back.
 ///
@@ -151,6 +152,7 @@ enum ServeSelfTest {
         check(read.count == 4 && read[0].name == "model" && read[0].text == "parakeet-v3" && read[2].text == "en", "serve: a form's fields are read")
         check(read.last?.name == "file" && read.last?.filename == "a b.wav" && read.last?.data == Data([0, 1, 13, 10, 45, 45, 255]), "serve: and its file comes through byte for byte")
         check(Form.parts(Data("nothing".utf8), boundary: "x").isEmpty, "serve: what is no form has no parts")
+        forms()
 
         check(Engine.named("parakeet-v3") == .parakeet && Engine.named("Transcribe-2-Nano") == .nano && Engine.named("transcribe2") == .transcribe && Engine.named("whisper-1") == nil && Engine.named("mac") == nil, "serve: models are known by their names, and other services' are not")
         check(Desk.code("en-US") == "en" && Desk.code("FR") == "fr" && Desk.code("auto") == nil && Desk.code(" ") == nil && Desk.code(nil) == nil, "serve: a language is taken as its two letters")
@@ -222,6 +224,56 @@ enum ServeSelfTest {
         check(Mcp.length(12.4) == "12 s" && Mcp.length(185) == "3 min 5 s" && Mcp.length(3725) == "1 h 2 min", "serve: a length is said in hours, minutes and seconds")
     }
 
+    /// Whether a part is a stretch of the body it came in, and not a copy of it.
+    private static func isInside(_ part: Data, _ body: Data) -> Bool {
+        body.withUnsafeBytes { whole in
+            part.withUnsafeBytes { piece in
+                guard let from = whole.baseAddress, let at = piece.baseAddress else { return false }
+                return at >= from && at + piece.count <= from + whole.count
+            }
+        }
+    }
+
+    /// Forms that are odd or broken, and sound that looks like the form's own marks.
+    private static func forms() {
+        func file(_ name: String, _ data: Data) -> Data { Data("--XX\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"a.wav\"\r\n\r\n".utf8) + data + Data("\r\n".utf8) }
+        let end = Data("--XX--\r\n".utf8)
+        let sound = Data((0..<100_000).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8) })
+        let body = file("file", sound) + end
+        let whole = Form.parts(body, boundary: "XX")
+        check(whole.count == 1 && whole[0].data == sound && isInside(whole[0].data, body), "serve: a file in a form is a stretch of what was sent, and not a copy")
+        let shifted = (Data("before".utf8) + body).dropFirst(6)
+        check(Form.parts(shifted, boundary: "XX").map(\.data) == [sound], "serve: and is found when what was sent does not start at 0")
+        let alike = Data("\r\n--X\r\n\r\n --XX--XX\r\n-\r\n--".utf8)
+        check(Form.parts(file("file", alike) + end, boundary: "XX").map(\.data) == [alike], "serve: sound that is almost a boundary does not end the file")
+        let several = Form.parts(file("file", Data()) + file("file", sound) + file("other", alike) + end, boundary: "XX")
+        check(several.map(\.name) == ["file", "file", "other"] && several.map(\.data) == [Data(), sound, alike], "serve: several files come through, an empty one too")
+        check(Form.parts(file("file", alike) + file("file", sound), boundary: "XX").map(\.data) == [alike] && Form.parts(file("file", sound).dropLast(2), boundary: "XX").isEmpty && Form.parts(Data(), boundary: "XX").isEmpty,
+              "serve: a file whose end never came is left out")
+    }
+
+    /// A long upload lies in a file, and stays there: neither reading the form nor keeping its recording may
+    /// bring it into memory. Under a name that is not “file” it is refused, at no greater cost.
+    private static func upload(token: String) async {
+        for (name, says) in [("file", ["no_model", "unreadable"]), ("audio", ["no_file"])] {
+            let url = App.home.appendingPathComponent("body-check")
+            defer { try? FileManager.default.removeItem(at: url) }
+            FileManager.default.createFile(atPath: url.path, contents: Data("--XX\r\nContent-Disposition: form-data; name=\"\(name)\"; filename=\"a.wav\"\r\n\r\n".utf8))
+            guard let handle = try? FileHandle(forWritingTo: url) else { return check(false, "serve: a long upload is kept in a file") }
+            _ = try? handle.seekToEnd()
+            let piece = Data(repeating: 200, count: 1 << 20)
+            for _ in 0..<64 { try? handle.write(contentsOf: piece) }
+            try? handle.write(contentsOf: Data("\r\n--XX--\r\n".utf8))
+            try? handle.close()
+            let body = (try? Data(contentsOf: url, options: .alwaysMapped)) ?? Data()
+            let before = MemoryTool.footprint().highest
+            let answer = await Router.answer(request("POST", "/v1/audio/transcriptions", token: token, headers: ["Content-Type": "multipart/form-data; boundary=XX"], body: body), token: token, port: 5000)
+            let more = MemoryTool.footprint().highest - before
+            let code = (json(answer)["error"] as? [String: Any])?["code"] as? String ?? ""
+            check(body.count > 64 << 20 && says.contains(code) && more < 32, String(format: "serve: 64 MB sent as “%@” are not brought into memory (%.1f MB more)", name, more))
+        }
+    }
+
     // MARK: - Who is let in
 
     private static func router() async {
@@ -250,6 +302,8 @@ enum ServeSelfTest {
         let get = await Router.answer(request("GET", "/mcp", token: token), token: token, port: 5000)
         check(get.status == 405 && get.headers["Allow"] == "POST", "serve: MCP is spoken with POST alone")
         check(await status(request("POST", "/v1/audio/transcriptions", token: token, headers: ["Content-Type": "text/plain"])) == 415, "serve: a recording comes as a form or as a path")
+
+        await upload(token: token)
 
         func mcp(_ message: Any) async -> HTTPResponse {
             let body = (try? JSONSerialization.data(withJSONObject: message)) ?? Data()
@@ -333,6 +387,43 @@ enum ServeSelfTest {
         store.clear()
     }
 
+    /// Large uploads over the line: the file comes through whole though what it lay in is deleted, and nothing
+    /// is left behind by a program that goes away half way.
+    private static func lines(port: Int, token: String) async {
+        let inbox = App.home.appendingPathComponent("inbox-check", isDirectory: true)
+        let sound = Data((0..<(HTTPConnection.inMemory + 123_457)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ $0 >> 8) })
+        let sent = form([("model", "nano")], file: ("a.wav", sound))
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        parameters.acceptLocalOnly = true
+        guard let listener = try? NWListener(using: parameters, on: .any) else { return check(false, "serve: a line of its own to check") }
+        listener.newConnectionHandler = { line in
+            HTTPConnection(line, inbox: inbox) { request in
+                let kept = (try? FileManager.default.contentsOfDirectory(atPath: inbox.path)) ?? []
+                let parts = Form.parts(request.body, boundary: Form.boundary(request.header("content-type") ?? "") ?? "")
+                // As when the server is switched off meanwhile.
+                try? FileManager.default.removeItem(at: inbox)
+                return .text(kept.count == 1 && parts.count == 2 && parts[0].text == "nano" && parts[1].data == sound ? "whole" : "broken")
+            }.start()
+        }
+        listener.start(queue: DispatchQueue(label: "serve-check"))
+        for _ in 0..<100 where (listener.port?.rawValue ?? 0) == 0 { try? await Task.sleep(nanoseconds: 50_000_000) }
+        let answered = await ask("POST", "/", port: Int(listener.port?.rawValue ?? 0), token: nil, type: sent.type, body: sent.body)
+        listener.cancel()
+        check(String(decoding: answered.body, as: UTF8.self) == "whole", "serve: a long upload comes through byte for byte, though its file is deleted while it is read")
+
+        func left() -> Int { ((try? FileManager.default.contentsOfDirectory(atPath: LocalServer.inbox.path)) ?? []).count }
+        let line = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(port)) ?? .any, using: .tcp)
+        line.start(queue: DispatchQueue(label: "serve-check"))
+        let head = "POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nAuthorization: Bearer \(token)\r\nContent-Type: \(sent.type)\r\nContent-Length: \(sent.body.count)\r\n\r\n"
+        line.send(content: Data(head.utf8) + sent.body.prefix(sent.body.count / 2), completion: .contentProcessed { _ in })
+        for _ in 0..<100 where left() == 0 { try? await Task.sleep(nanoseconds: 50_000_000) }
+        let arriving = left()
+        line.cancel()
+        for _ in 0..<100 where left() > 0 { try? await Task.sleep(nanoseconds: 50_000_000) }
+        check(arriving == 1 && left() == 0, "serve: an upload that stops half way leaves nothing behind")
+    }
+
     private static func live() async {
         Preferences.shared.servesApps = true
         Preferences.shared.serverPort = 0
@@ -350,6 +441,8 @@ enum ServeSelfTest {
         let got12 = await ask("GET", "/v1/models", port: port, token: "dsk_wrong").status
         check(got11 == 401 && got12 == 401, "serve: and one without it is not")
         check(await ask("GET", "/v1/models", port: port, token: token, headers: ["Origin": "http://localhost:3000"]).status == 403, "serve: nor a web page")
+
+        await lines(port: port, token: token)
 
         let here = Desk.here()
         let listed = (object(await ask("GET", "/v1/models", port: port, token: token).body)["data"] as? [[String: Any]]) ?? []

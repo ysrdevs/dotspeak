@@ -58,6 +58,7 @@ struct FormPart {
     var name: String
     var filename: String?
     var type: String?
+    /// A stretch of the body and not a copy, which for a long recording would fill memory: it does not start at 0.
     var data: Data
     var text: String { String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
 }
@@ -131,7 +132,7 @@ enum Form {
                     type = value
                 }
             }
-            if let name { parts.append(FormPart(name: name, filename: filename, type: type, data: body.subdata(in: head.upperBound..<next.lowerBound))) }
+            if let name { parts.append(FormPart(name: name, filename: filename, type: type, data: body[head.upperBound..<next.lowerBound])) }
             at = next.upperBound
         }
         return parts

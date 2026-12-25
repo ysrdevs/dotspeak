@@ -155,10 +155,10 @@ enum EngineSelfTest {
             // Taken away while it is on its way, it leaves nothing.
             Models.shared.fetch(engine)
             try? await Task.sleep(for: .milliseconds(150))
-            let begun = FileManager.default.fileExists(atPath: Models.folder(engine).path)
+            let coming = FileManager.default.fileExists(atPath: Models.folder(engine).path)
             Models.shared.remove(engine)
             while Models.shared.isFetching(engine) { try? await Task.sleep(for: .milliseconds(5)) }
-            check(begun && !FileManager.default.fileExists(atPath: Models.folder(engine).path) && Models.shared.problems[engine] == nil, "\(name): removed in the middle of its download, nothing of it is left")
+            check(coming && !FileManager.default.fileExists(atPath: Models.folder(engine).path) && Models.shared.problems[engine] == nil, "\(name): removed in the middle of its download, nothing of it is left")
             // Fetched as the app fetches it.
             check(!Models.shared.has(engine), "\(name): not here before it is fetched")
             var steps = 0

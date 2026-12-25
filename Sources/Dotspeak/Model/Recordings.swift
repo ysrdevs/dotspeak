@@ -19,6 +19,39 @@ struct Recording: Codable, Equatable, Identifiable {
     var lines: [Passage] = []
     /// Every word with its time. Empty when the model that wrote it down times no words.
     var timed: [Word] = []
+    /// Set when the lines and the timed words are not here but in the recording's own file: which of them it has.
+    private(set) var apart: Apart?
+
+    struct Apart: Equatable {
+        var lines, words: Bool
+    }
+
+    var hasLines: Bool { apart?.lines ?? !lines.isEmpty }
+    var timesWords: Bool { apart?.words ?? !timed.isEmpty }
+
+    /// As the list has it: without its times, and saying which there are.
+    var bare: Recording {
+        var bare = self
+        bare.apart = Apart(lines: hasLines, words: timesWords)
+        (bare.lines, bare.timed) = ([], [])
+        return bare
+    }
+
+    /// The same recording with the times its own file has.
+    func with(_ own: Recording) -> Recording {
+        var whole = self
+        (whole.lines, whole.timed, whole.apart) = (own.lines, own.timed, nil)
+        return whole
+    }
+
+    /// Whether this, read from a file, is all of a recording. A file has the words' times to the hundredth.
+    func keeps(_ other: Recording) -> Bool {
+        func near(_ one: Double, _ other: Double) -> Bool { abs(one - other) < 0.006 }
+        guard timed.count == other.timed.count, zip(timed, other.timed).allSatisfy({ $0.text == $1.text && near($0.start, $1.start) && near($0.end, $1.end) }) else { return false }
+        var same = other
+        same.timed = timed
+        return self == same
+    }
 
     init(id: String = UUID().uuidString, date: Date, name: String, text: String, seconds: Double, words: Int, model: String, lines: [Passage] = [], timed: [Word] = []) {
         (self.id, self.date, self.name, self.text, self.seconds, self.words, self.model, self.lines, self.timed) = (id, date, name, text, seconds, words, model, lines, timed)
@@ -36,6 +69,32 @@ struct Recording: Codable, Equatable, Identifiable {
         model = try fields.decodeIfPresent(String.self, forKey: .model) ?? ""
         lines = try fields.decodeIfPresent([Passage].self, forKey: .lines) ?? []
         timed = try fields.decodeIfPresent([Word].self, forKey: .timed) ?? []
+        if lines.isEmpty, timed.isEmpty, let hasLines = try fields.decodeIfPresent(Bool.self, forKey: .hasLines) {
+            apart = Apart(lines: hasLines, words: try fields.decodeIfPresent(Bool.self, forKey: .timesWords) ?? false)
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, date, name, text, seconds, words, model, lines, timed, hasLines, timesWords
+    }
+
+    /// An older version finds everything it knows, and only the times missing where they are apart.
+    func encode(to encoder: Encoder) throws {
+        var fields = encoder.container(keyedBy: CodingKeys.self)
+        try fields.encode(id, forKey: .id)
+        try fields.encode(date, forKey: .date)
+        try fields.encode(name, forKey: .name)
+        try fields.encode(text, forKey: .text)
+        try fields.encode(seconds, forKey: .seconds)
+        try fields.encode(words, forKey: .words)
+        try fields.encode(model, forKey: .model)
+        if let apart {
+            try fields.encode(apart.lines, forKey: .hasLines)
+            try fields.encode(apart.words, forKey: .timesWords)
+        } else {
+            try fields.encode(lines, forKey: .lines)
+            try fields.encode(timed, forKey: .timed)
+        }
     }
 
     /// The name without its ending, for a file saved beside it.
@@ -69,6 +128,8 @@ final class Recordings {
         var isUp: Bool { lock.withLock { up } }
     }
 
+    /// Without their times, which are read when they are asked for: see `whole`. One whose own file is not
+    /// written yet still has them.
     private(set) var entries: [Recording] = []
     private(set) var work: Work?
     private(set) var waiting: [URL] = []
@@ -78,7 +139,11 @@ final class Recordings {
     /// Files that were made for a drop and are Dotspeak's to delete: a recording dragged out of an app that
     /// had no file for it yet.
     private var borrowed: Set<URL> = []
-    private let file = App.home.appendingPathComponent("recordings.json")
+    private let shelf = Shelf(in: App.home)
+    /// The ones the list on disk does not name yet.
+    private var unlisted: Set<String> = []
+    /// Whether recordings are being moved into files of their own.
+    private(set) var moving = false
 
     /// Where a recording that was dragged out of another app is put while it is written down.
     static let inbox = App.home.appendingPathComponent("dropped", isDirectory: true)
@@ -91,22 +156,38 @@ final class Recordings {
     func load() {
         // A recording that was dragged in and never finished is not left lying about.
         try? FileManager.default.removeItem(at: Self.inbox)
+        unlisted = []
         guard keeps else {
             entries = []
-            try? FileManager.default.removeItem(at: file)
+            shelf.empty()
             return
         }
-        entries = (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([Recording].self, from: $0) } ?? []
+        let found = shelf.load()
+        (entries, unlisted) = (found.entries, found.unlisted)
+        move(opened: true)
+        if found.owed { save() }
     }
 
     func add(_ recording: Recording) {
-        entries.insert(recording, at: 0)
+        // Its own file first: should the list not be written after it, the recording is found there.
+        if keeps, shelf.put(recording, new: true) {
+            unlisted.insert(recording.id)
+            entries.insert(recording.bare, at: 0)
+        } else {
+            entries.insert(recording, at: 0)
+        }
         save()
     }
 
     func remove(_ id: String) {
         entries.removeAll { $0.id == id }
-        save()
+        let busy = moving
+        let listed = save()
+        guard !entries.isEmpty, keeps, listed || unlisted.contains(id) else { return }
+        shelf.drop(id)
+        unlisted.remove(id)
+        // What was deleted is not left in the list from before the move either.
+        if !busy, shelf.hasBefore, case .read(let now) = Shelf.read(shelf.list), now == entries { shelf.dropBefore() }
     }
 
     func clear() {
@@ -114,16 +195,127 @@ final class Recordings {
         save()
     }
 
-    /// Writes the list as the settings now stand: a history that is switched off takes the file with it.
-    func save() {
-        if entries.isEmpty || !keeps {
-            try? FileManager.default.removeItem(at: file)
-        } else if let data = try? JSONEncoder().encode(entries) {
-            try? data.write(to: file, options: .atomic)
-            // The user's own words: nobody else on this Mac may read the file.
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+    /// Writes the list as the settings now stand: a history that is switched off takes every file with it.
+    /// Says whether what is on disk is what is here.
+    @discardableResult
+    func save() -> Bool {
+        defer { told() }
+        guard !entries.isEmpty, keeps else {
+            // Until the app is quit they still have their times.
+            entries = Self.whole(entries, shelf)
+            unlisted = []
+            shelf.empty()
+            return true
         }
-        told()
+        guard shelf.write(entries) else { return false }
+        unlisted.forEach(shelf.settle)
+        unlisted = []
+        move()
+        return true
+    }
+
+    /// A recording with its lines and the time of every word, read from its own file. When that can't be read
+    /// it comes back as it is: the words are in the list.
+    func whole(_ recording: Recording) -> Recording {
+        guard recording.apart != nil else { return recording }
+        if let here = entries.first(where: { $0.id == recording.id }), here.apart == nil { return here }
+        return Self.whole(recording, shelf)
+    }
+
+    private nonisolated static func whole(_ recording: Recording, _ shelf: Shelf) -> Recording {
+        guard let apart = recording.apart else { return recording }
+        guard apart.lines || apart.words else { return recording.with(recording) }
+        return shelf.read(recording.id).map(recording.with) ?? recording
+    }
+
+    /// Many at once: each has a file to be read.
+    private nonisolated static func whole(_ recordings: [Recording], _ shelf: Shelf) -> [Recording] {
+        var all = recordings
+        all.withUnsafeMutableBufferPointer { all in
+            nonisolated(unsafe) let all = all
+            DispatchQueue.concurrentPerform(iterations: all.count) { all[$0] = whole(all[$0], shelf) }
+        }
+        return all
+    }
+
+    // MARK: Moving into files of their own
+
+    /// Gives every recording whose times are still in the list a file of its own: all of them the first time
+    /// after a version that kept them there, and later what such a version added. It is done aside, a recording
+    /// at a time, and the list stays as it is until each file has been read back.
+    private func move(opened: Bool = false) {
+        guard !moving, keeps else { return }
+        let checks = opened && shelf.hasBefore
+        var left = entries.filter { $0.apart == nil }
+        if !left.isEmpty {
+            // Two of one name would share a file: they stay in the list.
+            let names = Dictionary(entries.map { ($0.id.lowercased(), 1) }, uniquingKeysWith: +)
+            left.removeAll { names[$0.id.lowercased()] != 1 }
+        }
+        guard !left.isEmpty || checks else { return }
+        moving = true
+        let apart = checks ? entries.filter { $0.apart != nil } : []
+        let shelf = shelf
+        DispatchQueue.global(qos: .utility).async { [left] in
+            var some = false
+            if !checks || Self.mend(apart, shelf), shelf.hasRoom {
+                for recording in left where DispatchQueue.main.sync(execute: { MainActor.assumeIsolated { Recordings.shared.has(recording.id) } }) {
+                    guard let bare = Self.move(recording, shelf) else { continue }
+                    if DispatchQueue.main.sync(execute: { MainActor.assumeIsolated { Recordings.shared.moved(bare) } }) { some = true }
+                }
+                if some { shelf.flush() }
+            }
+            DispatchQueue.main.async { MainActor.assumeIsolated { Recordings.shared.endMove(some) } }
+        }
+    }
+
+    /// Writes one recording's own file and reads it back. Nil when it is not there as it should be: then the
+    /// recording stays in the list, whole.
+    private nonisolated static func move(_ recording: Recording, _ shelf: Shelf) -> Recording? {
+        if recording.lines.isEmpty, recording.timed.isEmpty, shelf.has(recording.id) {
+            // An older version has been at the list since, and dropped what it did not know. The times are still here.
+            return shelf.read(recording.id).map { recording.with($0).bare }
+        }
+        guard shelf.put(recording), let read = shelf.read(recording.id), read.keeps(recording) else { return nil }
+        shelf.flush(recording.id)
+        return recording.bare
+    }
+
+    /// Looks, the first time after a move, whether every recording's own file can be read, and writes one that
+    /// can't be once more from the list of before. Then that list is let go.
+    private nonisolated static func mend(_ apart: [Recording], _ shelf: Shelf) -> Bool {
+        let lost = Set(apart.filter { shelf.read($0.id) == nil }.map(\.id))
+        if !lost.isEmpty {
+            guard case .read(let before) = Shelf.read(shelf.before) else { return false }
+            for recording in before where recording.apart == nil && lost.contains(recording.id) {
+                guard move(recording, shelf) != nil else { return false }
+                _ = DispatchQueue.main.sync { MainActor.assumeIsolated { Recordings.shared.moved(recording.bare) } }
+            }
+        }
+        shelf.dropBefore()
+        return true
+    }
+
+    /// Whether a recording is still one to be kept.
+    private func has(_ id: String) -> Bool { keeps && entries.contains { $0.id == id } }
+
+    /// A recording's own file is written: its times need not be here any more.
+    private func moved(_ bare: Recording) -> Bool {
+        guard keeps, let index = entries.firstIndex(where: { $0.id == bare.id }) else {
+            // Deleted meanwhile, or nothing is to be kept any more.
+            if keeps { shelf.drop(bare.id) } else { shelf.empty() }
+            return false
+        }
+        guard shelf.has(bare.id) else { return false }
+        entries[index] = bare
+        return true
+    }
+
+    private func endMove(_ some: Bool) {
+        moving = false
+        guard some, keeps, !entries.isEmpty else { return }
+        shelf.keepBefore()
+        save()
     }
 
     private func told() { NotificationCenter.default.post(name: Self.changed, object: nil) }
@@ -360,8 +552,8 @@ final class Recordings {
     nonisolated static func can(_ recording: Recording, be kind: Kind) -> Bool {
         switch kind {
         case .text: return true
-        case .timedText, .lines, .webLines: return !recording.lines.isEmpty
-        case .words, .webWords: return !recording.timed.isEmpty
+        case .timedText, .lines, .webLines: return recording.hasLines
+        case .words, .webWords: return recording.timesWords
         }
     }
 
@@ -419,7 +611,7 @@ final class Recordings {
                 })
             }
         }
-        if recording.timed.isEmpty {
+        if !recording.timesWords {
             items.append(.separator())
             items.append(.heading(Self.noWordTimes))
         }
@@ -431,6 +623,14 @@ final class Recordings {
     /// Asks where, and saves it there as the kind that was chosen.
     func export(_ recording: Recording, as kind: Kind, from window: NSWindow?) {
         guard App.scratchHome == nil else { return }
+        let recording = whole(recording)
+        guard recording.apart == nil || kind == .text else {
+            let alert = NSAlert()
+            alert.messageText = "The times of \(recording.name) could not be read."
+            alert.informativeText = "Its words are all here, and can be saved as plain text."
+            if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+            return
+        }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "\(recording.stem).\(kind.ending)"
         panel.allowedContentTypes = [kind.type]

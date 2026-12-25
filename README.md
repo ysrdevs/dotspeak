@@ -169,7 +169,7 @@ In a password field the text is copied and not typed.
 - The first time a language is used, macOS downloads what it needs for it from Apple.
 - A model is downloaded from Hugging Face or GitHub when you choose it, and only then. Every file is checked against a checksum that is part of Dotspeak.
 - History is the words only, in a file only you can read. It can be shorter, off or cleared, in Settings.
-- A recording or a video you hand over is read where it lies, and Dotspeak keeps no copy of it. Its words are kept like the history: in a file only you can read, and not at all with the history off.
+- A recording or a video you hand over is read where it lies, and Dotspeak keeps no copy of it. Its words are kept like the history: in files only you can read, and not at all with the history off.
 - Dotspeak watches for its keys. It does not read what you type.
 - With Tidy with a model on, Dotspeak reads the name of the app in front, the site when it is a browser, and up to 160 characters before the cursor, to choose the tone and to carry a sentence on. With Speak to edit on, it reads the selected text. Both are used for that one dictation on this Mac and kept nowhere, and a password field is never read.
 - The microphone is open only while Dotspeak is listening, and the pill shows when it is.

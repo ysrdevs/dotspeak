@@ -40,6 +40,8 @@ enum CoreSelfTest {
         about()
         history()
         recordings()
+        await recordingsKept()
+        await recordingsInterrupted()
         pages()
         return SelfTest.finish()
     }
@@ -1214,9 +1216,9 @@ enum CoreSelfTest {
         store.add(made)
         let mode = (try? FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int) ?? 0
         let written = (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        check(mode == 0o600 && written.contains("memo.m4a") && written.contains("[\"Then\",2.4,2.8]") && !written.contains("\\/") && !written.contains("audio"), "recordings: only the user may read the file, which holds the name and the words and neither the sound nor where it lies")
+        check(mode == 0o600 && written.contains("memo.m4a") && written.contains("Ask Nadia. Then go.") && !written.contains("[\"Then\",2.4,2.8]") && !written.contains("\\/") && !written.contains("audio"), "recordings: only the user may read the file, which holds the name and the words and neither the sound nor where it lies")
         store.load()
-        check(store.entries == [made], "recordings: it is read back as it was written")
+        check(store.entries == [made.bare] && store.entries.map(store.whole) == [made], "recordings: it is read back as it was written")
         let old = Data(#"[{"id":"a","date":0,"name":"old.wav","text":"Two words"}]"#.utf8)
         let read = try? JSONDecoder().decode([Recording].self, from: old)
         check(read?.first?.words == 2 && read?.first?.timed.isEmpty == true && read?.first?.lines.isEmpty == true, "recordings: one kept with less about it is still read")
@@ -1239,6 +1241,7 @@ enum CoreSelfTest {
         check(Recordings.Kind.allCases.map(\.ending) == ["txt", "txt", "srt", "srt", "vtt", "vtt"], "recordings: each with its own ending")
         check(Recordings.Kind.allCases.allSatisfy { Recordings.can(made, be: $0) } && Recordings.Kind.allCases.filter { Recordings.can(untimed, be: $0) } == [.text, .timedText, .lines, .webLines], "recordings: one whose words were not timed cannot be saved a word at a time")
         let offered = store.saveItems(for: made) { nil }.map { "\($0.title)\($0.isEnabled ? "" : " -")" }
+        check(store.saveItems(for: made.bare) { nil }.map { "\($0.title)\($0.isEnabled ? "" : " -")" } == offered, "recordings: and the same with its times in a file of their own, which is not opened for it")
         check(offered == ["Text (.txt) -", "Plain", "With Times", " -", "Subtitles (.srt) -", "A Line at a Time", "A Word at a Time", " -", "Web Subtitles (.vtt) -", "A Line at a Time", "A Word at a Time"], "recordings: the menu offers them under three headings")
         let fewer = store.saveItems(for: untimed) { nil }
         check(fewer.count == 13 && !fewer[6].isEnabled && !fewer[10].isEnabled && fewer[5].isEnabled && fewer[12].title == "No word was timed in this one. Word times in Settings does it for the next.", "recordings: and says why a word at a time cannot be chosen")
@@ -1290,6 +1293,215 @@ enum CoreSelfTest {
         store.stop()
         check(store.work?.stopping == true && store.waiting.isEmpty, "recordings: stopping lets go of the ones that wait")
         store.pretend(nil)
+        store.clear()
+    }
+
+    /// A recording with as many timed words and lines as asked for, none of them like another's.
+    private static func recorded(_ id: String, _ count: Int = 3, timed: Bool = true) -> Recording {
+        let words = (0..<count).map { Word(text: "\(id)\($0)", start: Double($0), end: Double($0) + 0.25) }
+        let lines = words.map { Passage(start: $0.start, end: $0.end, text: $0.text) }
+        return Recording(id: id, date: Demo.clock.addingTimeInterval(-Double(id.unicodeScalars.reduce(0) { $0 + Int($1.value) })), name: "\(id).m4a", text: words.map(\.text).joined(separator: " "), seconds: Double(count), words: count, model: "m", lines: timed ? lines : [], timed: timed ? words : [])
+    }
+
+    private static let list = App.home.appendingPathComponent("recordings.json")
+    private static let folder = App.home.appendingPathComponent("recordings", isDirectory: true)
+
+    /// What is in the folder beside the list.
+    private static var beside: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).sorted() }
+
+    /// The home as a version left it that kept the times in the list.
+    private static func older(_ all: [Recording], clean: Bool = true) {
+        if clean { Recordings.shared.clear() }
+        try? JSONEncoder().encode(all).write(to: list, options: .atomic)
+    }
+
+    /// The app opened again, once it has done everything it does by itself.
+    private static func reopened() async -> [Recording] {
+        Recordings.shared.load()
+        await moved()
+        return Recordings.shared.entries.map(Recordings.shared.whole)
+    }
+
+    private static func moved() async {
+        for _ in 0..<5000 where Recordings.shared.moving { try? await Task.sleep(nanoseconds: 2_000_000) }
+    }
+
+    /// Where the recordings lie, and every way they come and go.
+    private static func recordingsKept() async {
+        let store = Recordings.shared
+        let files = FileManager.default
+        func mode(_ url: URL) -> Int { (try? files.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int) ?? 0 }
+        func size(_ url: URL) -> Int { (try? files.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0 }
+        let three = [recorded("A", 5), recorded("B", 4, timed: false), recorded("C", 2000)]
+
+        older(three)
+        let was = size(list)
+        store.load()
+        check(store.entries == three && store.moving, "recordings kept: a list with the times in it is read as it always was")
+        await moved()
+        check(store.entries == three.map(\.bare) && store.entries.map(store.whole) == three && beside == ["A.json", "B.json", "C.json", "before.list"], "recordings kept: and each is moved into a file of its own, with the old list kept until that has been read")
+        check(size(list) * 3 < was && mode(folder) == 0o700 && mode(list) == 0o600 && beside.filter { $0.hasSuffix(".json") }.allSatisfy { mode(folder.appendingPathComponent($0)) == 0o600 }, "recordings kept: the list is small, and only the user may read any of it")
+        let plain = (try? JSONSerialization.jsonObject(with: Data(contentsOf: list)) as? [[String: Any]]) ?? []
+        check(plain.count == 3 && plain.allSatisfy { Set($0.keys) == ["id", "date", "name", "text", "seconds", "words", "model", "hasLines", "timesWords"] }, "recordings kept: an older version finds every recording in it, with its words")
+        let again = await reopened()
+        check(again == three && beside == ["A.json", "B.json", "C.json"], "recordings kept: opened again everything is there, and the old list is let go")
+        check(Recordings.can(store.entries[0], be: .words) && !Recordings.can(store.entries[1], be: .lines), "recordings kept: what one can be saved as is known without its file")
+
+        // Two in quick succession, then gone: nothing is waited for.
+        let before = (try? files.attributesOfItem(atPath: folder.appendingPathComponent("C.json").path)[.modificationDate] as? Date) ?? nil
+        store.add(recorded("D"))
+        store.add(recorded("E"))
+        store.load()
+        check(store.entries.map(store.whole) == [recorded("E"), recorded("D")] + three && beside == ["A.json", "B.json", "C.json", "D.json", "E.json"], "recordings kept: two added one after the other are both there, straight after")
+        store.remove("A")
+        let after = (try? files.attributesOfItem(atPath: folder.appendingPathComponent("C.json").path)[.modificationDate] as? Date) ?? nil
+        check(store.entries.map(\.id) == ["E", "D", "B", "C"] && beside == ["B.json", "C.json", "D.json", "E.json"] && before != nil && before == after, "recordings kept: one that is deleted takes its file with it, and no other is written again")
+
+        // An older version read the list, dropped what it did not know, deleted one and added one with its times.
+        var back = store.entries.filter { $0.id != "D" }.map { Recording(id: $0.id, date: $0.date, name: $0.name, text: $0.text, seconds: $0.seconds, words: $0.words, model: $0.model) }
+        back.insert(recorded("F"), at: 0)
+        older(back, clean: false)
+        let forward = await reopened()
+        check(forward == [recorded("F"), recorded("E"), three[1], three[2]] && !beside.contains("D.json") && beside.contains("F.json"), "recordings kept: after an older version was at the list, its changes stand and the times are found again")
+        store.remove("F")
+        let kept = (try? Data(contentsOf: folder.appendingPathComponent("before.list"))) != nil
+        check(!kept && !((try? String(contentsOf: list, encoding: .utf8)) ?? "F0").contains("F0"), "recordings kept: deleting one leaves its words nowhere, the old list neither")
+        try? files.removeItem(at: list)
+        let cleared = await reopened()
+        check(cleared.isEmpty && !files.fileExists(atPath: folder.path), "recordings kept: what an older version cleared is cleared")
+
+        // A times file that is gone or broken.
+        older(three)
+        _ = await reopened()
+        _ = await reopened()
+        try? files.removeItem(at: folder.appendingPathComponent("A.json"))
+        try? Data("{\"id\":".utf8).write(to: folder.appendingPathComponent("C.json"))
+        let worn = await reopened()
+        check(worn.map(\.text) == three.map(\.text) && worn[0].lines.isEmpty && worn[2].lines.isEmpty && beside.contains("C.json"), "recordings kept: with its own file gone or broken a recording still has its words, and nothing more is deleted")
+        RecordingWindow.shared.open(store.entries[2])
+        check(RecordingWindow.shared.words.string == three[2].text && RecordingWindow.shared.words.stamps.isEmpty, "recordings kept: and opens, with no times beside them")
+        RecordingWindow.shared.close()
+
+        // A list that can't be made out.
+        older(three)
+        _ = await reopened()
+        _ = await reopened()
+        try? Data((try! Data(contentsOf: list)).dropLast(40)).write(to: list)
+        let broken = await reopened()
+        check(broken.map(\.id) == three.sorted { $0.date > $1.date }.map(\.id) && Set(broken.map(\.text)) == Set(three.map(\.text)) && broken.first { $0.id == "C" } == three[2] && beside.filter { $0.hasPrefix("damaged-") }.count == 1, "recordings kept: with the list broken every recording is found in its own file, and the list is kept aside")
+        let mended = await reopened()
+        check(mended == broken && beside.filter { $0.hasPrefix("damaged-") }.count == 1, "recordings kept: and it is whole again")
+        store.clear()
+        check(!files.fileExists(atPath: list.path) && !files.fileExists(atPath: folder.path), "recordings kept: clearing leaves no file at all, nor a list kept aside")
+        try? Data("[{\"id\":\"A\",\"da".utf8).write(to: list)
+        let nothing = await reopened()
+        store.add(recorded("D"))
+        let aside = beside.first { $0.hasPrefix("damaged-") }.flatMap { try? String(contentsOf: folder.appendingPathComponent($0), encoding: .utf8) }
+        check(nothing.isEmpty && aside == "[{\"id\":\"A\",\"da" && store.entries.count == 1, "recordings kept: a broken list with nothing beside it is not written over, but kept aside")
+
+        // The history switched off and on.
+        older(three)
+        _ = await reopened()
+        Preferences.shared.historyLimit = 0
+        store.save()
+        let held = store.entries
+        store.add(recorded("D"))
+        check(held == three && store.entries.count == 4 && !files.fileExists(atPath: list.path) && !files.fileExists(atPath: folder.path), "recordings kept: with the history off nothing is on disk, and until the app is quit every time is still there")
+        Preferences.shared.historyLimit = 200
+        store.save()
+        await moved()
+        let on = await reopened()
+        check(on == [recorded("D")] + three, "recordings kept: switched on again before that, all of it is kept again")
+        Preferences.shared.historyLimit = 0
+        let off = await reopened()
+        check(off.isEmpty && !files.fileExists(atPath: list.path) && !files.fileExists(atPath: folder.path), "recordings kept: opened with the history off, nothing is left of it")
+        Preferences.shared.historyLimit = 200
+
+        // While they are being moved.
+        older(three)
+        store.load()
+        store.remove("C")
+        store.add(recorded("D"))
+        await moved()
+        let amid = await reopened()
+        check(amid == [recorded("D"), three[0], three[1]] && beside == ["A.json", "B.json", "D.json"], "recordings kept: one added and one deleted during the move stay so")
+        older(three)
+        store.load()
+        store.clear()
+        await moved()
+        check(store.entries.isEmpty && !files.fileExists(atPath: list.path) && !files.fileExists(atPath: folder.path), "recordings kept: cleared during the move, nothing comes back")
+
+        // Names that are no names for a file, and two alike.
+        let odd = [recorded("../../out"), recorded("a/b"), recorded("same"), recorded("SAME"), recorded("")]
+        older(odd)
+        let strange = await reopened()
+        check(strange == odd && !files.fileExists(atPath: App.home.deletingLastPathComponent().appendingPathComponent("out.json").path), "recordings kept: whatever an id is, no file is written outside the folder and no two share one")
+        let twice = await reopened()
+        check(twice == odd, "recordings kept: and they are all there the next time")
+        store.clear()
+    }
+
+    /// The app gone, or the disk full, at every step there is: what is kept is all there the next time, once.
+    private static func recordingsInterrupted() async {
+        let store = Recordings.shared
+        let two = [recorded("A"), recorded("B", timed: false)]
+        var more = recorded("C")
+        more.date = Demo.clock
+        final class Steps: @unchecked Sendable {
+            private let lock = NSLock()
+            private var done = 0
+            private let last: Int, writes: Bool
+            init(_ last: Int, writes: Bool) { (self.last, self.writes) = (last, writes) }
+            var count: Int { lock.withLock { done } }
+            func allows(_ step: String) -> Bool {
+                if writes, step != "put", step != "list" { return true }
+                return lock.withLock { done += 1; return done <= last }
+            }
+        }
+        /// Does something with the disk giving out after each step in turn. Says what was found afterwards, and
+        /// that it was still so the time after that.
+        func broken(_ ready: () async -> Void, _ act: () async -> Void, full: Bool, _ right: ([Recording]) -> Bool) async -> (right: Bool, points: Int) {
+            for last in 0..<40 {
+                store.clear()
+                await ready()
+                let steps = Steps(last, writes: full)
+                Shelf.allows = steps.allows
+                await act()
+                await moved()
+                Shelf.allows = nil
+                let found = await reopened()
+                let again = await reopened()
+                let listed = Set(found.map(\.id))
+                guard right(found), again == found, Set(beside) == Set(listed.map { "\($0).json" }) else {
+                    print("     after \(last) steps: \(found.map(\.id)), then \(again.map(\.id)), beside \(beside)")
+                    return (false, last)
+                }
+                if steps.count <= last { return (true, last + 1) }
+            }
+            return (false, 40)
+        }
+        let settled = {
+            older(two)
+            _ = await reopened()
+            _ = await reopened()
+        }
+        for full in [false, true] {
+            let how = full ? "the disk full" : "the app gone"
+            func say(_ result: (right: Bool, points: Int), _ what: String) { check(result.right && result.points > 1, "recordings interrupted: with \(how) at any of \(result.points) points, \(what)") }
+            say(await broken({ older(two + [more]) }, { _ = await reopened(); _ = await reopened() }, full: full) { $0 == two + [more] }, "moving loses no recording and no time, and doubles none")
+            say(await broken({ older(two) }, { store.load(); store.add(more); await moved() }, full: full) { $0 == two || $0 == [more] + two }, "adding one during the move loses none that was there")
+            say(await broken(settled, { store.add(more) }, full: full) { $0 == two || $0 == [more] + two }, "adding one loses none that was there")
+            say(await broken(settled, { store.remove("A") }, full: full) { $0 == two || $0 == [two[1]] }, "deleting one touches no other")
+            say(await broken({ older(two); _ = await reopened(); try? FileManager.default.removeItem(at: folder.appendingPathComponent("A.json")) }, { _ = await reopened() }, full: full) { $0 == two }, "a file lost after the move is written again from the old list")
+            if !full { say(await broken(settled, { store.clear() }, full: full) { $0.map(\.text) == two.map(\.text) || $0.isEmpty }, "clearing is done or not done") }
+        }
+        // Its own file was written, and the list could not be.
+        await settled()
+        Shelf.allows = { $0 != "list" }
+        store.add(more)
+        Shelf.allows = nil
+        let found = await reopened()
+        check(found == [more] + two && beside == ["A.json", "B.json", "C.json"], "recordings interrupted: one the list could not be written for is found the next time, and is one like the others from then on")
         store.clear()
     }
 
@@ -1346,7 +1558,7 @@ enum CoreSelfTest {
         let reader = RecordingWindow.shared
         page.rows[0].onOpen(Recordings.shared.entries[0])
         check(reader.isOpen && reader.title.stringValue == "Planning call.m4a" && reader.words.string == Demo.recorded[0].text && reader.save.title == "Save As…", "recording: a click opens its words in a window of their own")
-        check(RecordingWindow.starts(of: Recordings.shared.entries[0]) == [0, 6, 12, 18] && reader.words.stamps == ["0:00", "0:06", "0:12", "0:18"] && RecordingWindow.starts(of: Recording(date: Demo.clock, name: "a", text: "One.\n\nTwo.", seconds: 3, words: 2, model: "m")).isEmpty,
+        check(RecordingWindow.starts(of: Recordings.shared.whole(Recordings.shared.entries[0])) == [0, 6, 12, 18] && reader.words.stamps == ["0:00", "0:06", "0:12", "0:18"] && RecordingWindow.starts(of: Recording(date: Demo.clock, name: "a", text: "One.\n\nTwo.", seconds: 3, words: 2, model: "m")).isEmpty,
               "recording: each paragraph has the time it begins at beside it, where the times are known")
         let ways = reader.saveItems(for: Recordings.shared.entries[0])
         check(ways.count == 13 && ways[1].isEnabled && ways[5].isEnabled && !ways[6].isEnabled, "recording: its Save As offers text and subtitles, and a word at a time only where the words were timed")

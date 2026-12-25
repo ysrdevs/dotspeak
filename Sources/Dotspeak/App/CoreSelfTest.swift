@@ -1278,9 +1278,9 @@ enum CoreSelfTest {
         check(held && made() < 100, "recordings page: wherever it is scrolled to, the right ones are in their places, and no more are made")
 
         // The Mac asks for more than is seen when it has time, and scrolls as far as it is told there is.
-        let few = made()
+        let few = page.live.count
         list.prepareContent(in: list.bounds)
-        let more = made()
+        let more = page.live.count
         for _ in 0..<20 { list.prepareContent(in: list.bounds) }
         let ready = list.preparedContentRect
         check(more > few && more - few <= 8 && made() < 100 && ready.height > scroll.contentView.bounds.height * 2 && ready.height <= scroll.contentView.bounds.height * 3 + 1
@@ -1309,9 +1309,7 @@ enum CoreSelfTest {
         }
         check(held, "recordings page: and in a small window and a large one")
 
-        page.live.values.first?.copy.action?()
-        go(0)
-        check(right() && !page.live.values.contains { $0.ticked }, "recordings page: a tick on one row's button is never seen on another's")
+        reused(page, window, list, go, keep)
 
         // What an assistive app is told: every one, from top to bottom, whether it can be seen or not.
         keep(90)
@@ -1322,6 +1320,121 @@ enum CoreSelfTest {
         store.remove("3")
         check(page.live.count == 89 && right(), "recordings page: and once it has asked, of every change to it")
         Demo.fillRecordings()
+    }
+
+    /// Rows are used again for other recordings as a long list is scrolled, and made ahead while nothing else goes on:
+    /// each says and looks what one made for its recording alone would.
+    private static func reused(_ page: RecordingsPane, _ window: MainWindow, _ list: NSView, _ go: (CGFloat) -> Void, _ keep: (Int) -> Void) {
+        let store = Recordings.shared
+        let seen = { (list.superview as? NSClipView)?.bounds ?? .zero }
+        func rest(_ seconds: TimeInterval = 1) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+        func look(_ row: RecordingRow) -> Data? { Capture.image(of: row)?.dataProvider?.data as Data? }
+        /// Every row there is shows its own recording, in its place, exactly as a new one does; and none is missing.
+        func right() -> Bool {
+            window.root.layoutSubtreeIfNeeded()
+            let shown = list.subviews.compactMap { $0 as? RecordingRow }.filter { !$0.isHidden }
+            let wanted = page.plan.rows.indices.filter { HistoryPane.Plan.lead + page.plan.rows[$0] < seen().maxY && HistoryPane.Plan.lead + page.plan.rows[$0] + RecordingRow.height > seen().minY }
+            guard wanted.allSatisfy({ page.live[$0] != nil }), shown.count == page.live.count, shown.allSatisfy({ row in page.live.values.contains { $0 === row } }) else { return false }
+            return page.live.allSatisfy { index, row in
+                let new = RecordingRow()
+                list.addSubview(new)
+                defer { new.removeFromSuperview() }
+                new.frame = row.frame
+                new.set(store.entries[index], today: Today(HistoryPane.now()))
+                new.layoutSubtreeIfNeeded()
+                row.layoutSubtreeIfNeeded()
+                return row.recording == store.entries[index] && row.frame.minY == page.plan.rows[index] + HistoryPane.Plan.lead
+                    && [row.time, row.text, row.meta].map(\.stringValue) == [new.time, new.text, new.meta].map(\.stringValue)
+                    && row.toolTip == new.toolTip && row.accessibilityLabel() == new.accessibilityLabel()
+                    && row.subviews.map(\.frame) == new.subviews.map(\.frame) && row.subviews.map(\.isHidden) == new.subviews.map(\.isHidden)
+                    && row.isAtRest && look(row) == look(new) && look(row) != nil
+            }
+        }
+
+        // As many as most people keep: all of them are there a moment later, and stay.
+        window.show(.dictionary)
+        keep(50)
+        let first = page.live.count
+        let (made, before) = (RecordingRow.made, page.live)
+        rest()
+        let all = page.live
+        check(first < 25 && all.count == 50 && RecordingRow.made - made == 50 - first && before.allSatisfy { all[$0.key] === $0.value } && page.heads.count == page.plan.days.count, "recordings page: the rows of a short list that cannot be seen are made while nothing else goes on")
+        for y in [40, 900, 5000, 333, 0] as [CGFloat] { go(min(y, list.frame.height - seen().height)) }
+        check(page.live == all && RecordingRow.made - made == 50 - first && right(), "recordings page: and stay, so that a scroll makes nothing")
+        store.remove("40")
+        check(page.live.count == 49 && right(), "recordings page: one of them out of sight can be deleted")
+
+        // Scrolled before they are all there, it takes the ones that went out of sight.
+        window.show(.dictionary)
+        keep(50)
+        let early = RecordingRow.made
+        let down = stride(from: CGFloat(0), through: list.frame.height - seen().height, by: 200)
+        for y in down { go(y) }
+        let more = RecordingRow.made - early
+        var held = right()
+        for y in down.reversed() { go(y); held = held && right() }
+        rest()
+        check(more < 12 && held && page.live.count == 50 && right(), "recordings page: scrolled before they are made, a short list makes few and is right, and has them all a moment later")
+
+        // It gives way to whatever comes up in between.
+        window.show(.dictionary)
+        keep(60)
+        for _ in 0..<500 where page.live.count < 25 { rest(0.002) }
+        let some = page.live.count
+        store.remove("1")
+        store.add(Recording(id: "new", date: Demo.clock, name: "new.m4a", text: "New.", seconds: 1, words: 1, model: "m"))
+        let whole = right()
+        window.show(.dictionary)
+        rest(0.3)
+        let away = page.live.count
+        window.show(.recordings)
+        rest()
+        check(some >= 25 && some < 60 && whole && away < 60 && page.live.count == 60 && right(), "recordings page: one that goes or comes meanwhile, or another page in front, does no harm to them")
+
+        keep(1000)
+        rest()
+        let below = page.live.keys.map { page.plan.rows[$0] }.max()! + HistoryPane.Plan.lead
+        check(below > seen().height * 2 - 100 && below < seen().height * 2 + 100 && right(), "recordings page: of a long list a window's height more is made, and no further")
+        let end = list.frame.height - seen().height
+        let most = RecordingRow.made
+        for y in stride(from: CGFloat(0), through: end, by: 200) { go(y) }
+        check(RecordingRow.made - most < 40, "recordings page: scrolled from end to end, no more are made than stay near what is seen")
+        var fine = true
+        for y in [30000, 30020, 30111, 12, 0, end, 700, 0] as [CGFloat] { go(y); fine = fine && right() }
+        check(fine, "recordings page: there and back, slowly and in leaps, each looks as a new one does")
+
+        // What was going on with a row stays with its recording, and is not seen on another.
+        func used(_ what: String, _ use: (RecordingRow) -> Void) {
+            go(5000)
+            guard let index = page.live.keys.sorted().dropFirst(4).first, let row = page.live[index] else { return check(false, "recordings page: \(what)") }
+            use(row)
+            go(15000)
+            let gone = !page.live.values.contains { $0 === row } && row.superview == nil
+            let others = right()
+            go(5000)
+            check(gone && others && right(), "recordings page: \(what) is not carried to another recording")
+        }
+        let event = NSEvent.enterExitEvent(with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+        let press = NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        used("the pointer") { $0.mouseEntered(with: event) }
+        used("the pointer on a button") { $0.save.mouseEntered(with: event) }
+        used("a button held down") { $0.delete.mouseDown(with: press) }
+        used("the tick of a copy") { $0.copy.action?() }
+        used("a motion") { row in
+            let move = CABasicAnimation(keyPath: "opacity")
+            (move.fromValue, move.toValue, move.duration) = (0, 1, 60)
+            row.meta.layer?.add(move, forKey: "fade")
+        }
+
+        // A row's buttons are for the recording it shows now.
+        go(20000)
+        let index = page.live.keys.sorted()[5]
+        page.live[index]?.copy.action?()
+        check(Typist.board.string(forType: .string) == store.entries[index].text, "recordings page: a row's button copies the recording it shows")
+        var left = store.entries
+        page.live[index]?.delete.action?()
+        left.remove(at: index)
+        check(store.entries == left && right(), "recordings page: and its other one deletes that one, with the list scrolled down")
     }
 
     // MARK: Recordings

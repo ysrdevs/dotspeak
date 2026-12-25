@@ -5,7 +5,7 @@ import ServiceManagement
 /// the switch; looking at it changes nothing and asks the user nothing.
 @MainActor
 enum LoginItem {
-    enum State: Equatable, Sendable {
+    enum State: Equatable {
         case off
         case on
         /// Asked for, and waiting for the user to allow it in System Settings.
@@ -18,7 +18,7 @@ enum LoginItem {
 
     /// Debug: in a scratch home, DOTSPEAK_LOGIN=on, off or approval shows the switch as it looks in that state, for
     /// a picture. Nothing is asked of macOS for it.
-    private static let pretended: State? = {
+    nonisolated private static let pretended: State? = {
         guard App.scratchHome != nil else { return nil }
         switch App.environment["DOTSPEAK_LOGIN"] {
         case "on": return .on
@@ -28,7 +28,8 @@ enum LoginItem {
         }
     }()
 
-    static let answer = Answer<State>(pretended: pretended) {
+    nonisolated static var state: State {
+        if let pretended { return pretended }
         switch SMAppService.mainApp.status {
         case .enabled: return .on
         case .requiresApproval: return .needsApproval
@@ -36,8 +37,8 @@ enum LoginItem {
         }
     }
 
-    /// What macOS last said, for whoever draws. Off for the first moment of a run.
-    static var state: State { answer.last ?? .off }
+    /// The same as last heard, for whoever draws: asking can take longer than half a frame.
+    static var known = Answer { state }
 
     /// Adds the app to the login items or takes it out. Returns what went wrong, in words, or nil.
     @discardableResult
@@ -45,7 +46,7 @@ enum LoginItem {
         requests += 1
         // A test run lives in a scratch folder and must leave the real list alone, whatever it clicks.
         guard App.scratchHome == nil else { return "Not changed in a test run" }
-        defer { answer.now() }
+        defer { known.learn(state) }
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             return nil

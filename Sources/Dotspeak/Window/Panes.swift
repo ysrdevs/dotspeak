@@ -1609,7 +1609,7 @@ final class SettingsPane: Page {
         bottom.onChange = { Preferences.shared.panelAtBottom = $0 }
         words.onChange = { Preferences.shared.showsWords = $0 }
         login.onChange = { [weak self] on in
-            if LoginItem.answer.now() == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(on) }
+            if LoginItem.state == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(on) }
             self?.refresh()
         }
         updates.onChange = { Preferences.shared.checksForUpdates = $0 }
@@ -2025,7 +2025,7 @@ final class SettingsPane: Page {
         globeRow?.isHidden = key != .fn
         bottom.isOn = preferences.panelAtBottom
         words.isOn = preferences.showsWords
-        let state = LoginItem.state
+        let state = LoginItem.known.state ?? .off
         login.isOn = state != .off
         loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
         updates.isOn = preferences.checksForUpdates

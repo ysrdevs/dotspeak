@@ -44,7 +44,7 @@ enum AppMenu {
         menu.addItem(.separator())
         menu.addItem(ActionItem("Open \(App.name)") { MainWindow.shared.show() })
         menu.addItem(ActionItem("Settings…", key: ",") { MainWindow.shared.show(.settings) })
-        let login = LoginItem.state
+        let login = LoginItem.known.state ?? .off
         menu.addItem(ActionItem(login == .needsApproval ? "Open at Login (allow it in System Settings)" : "Open at Login", checked: login != .off) {
             if login == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(login == .off) }
         })
@@ -110,7 +110,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// The menu opens at once with what macOS last said. If that has changed since, it is put right while open.
     func menuNeedsUpdate(_ menu: NSMenu) {
         AppMenu.fill(menu)
-        Setup.look()
     }
 
     func menuWillOpen(_ menu: NSMenu) { open = menu }

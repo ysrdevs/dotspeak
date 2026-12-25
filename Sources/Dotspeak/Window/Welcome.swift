@@ -4,16 +4,20 @@ import AppKit
 @MainActor
 enum Setup {
     /// The microphone is needed for everything; the other permission only for the held key and for typing.
-    /// Until macOS has said how the microphone stands, nothing is said to be missing.
-    static var missing: Bool {
-        (MicPermission.state ?? .granted) != .granted || (Preferences.shared.holdKey != .none && !Trust.granted)
+    private static func isMissing(_ microphone: MicPermission.State) -> Bool {
+        microphone != .granted || (Preferences.shared.holdKey != .none && !Trust.granted)
     }
 
-    /// Asks macOS again how things stand, without waiting: it never says when a switch was flipped in System
-    /// Settings. `.trustChanged` tells when something is different.
+    /// As last heard, for whoever draws. Until macOS has said how the microphone stands, nothing is missing.
+    static var missing: Bool { isMissing(MicPermission.known.state ?? .granted) }
+
+    /// The same with macOS asked, and waited for: for what is done about it.
+    static var missingNow: Bool { isMissing(MicPermission.state) }
+
+    /// Has macOS asked again how things stand, without waiting for it.
     static func look() {
-        MicPermission.answer.look()
-        LoginItem.answer.look()
+        MicPermission.known.look()
+        LoginItem.known.look()
     }
 }
 
@@ -55,16 +59,15 @@ final class PermissionControl: FlippedView {
         // Coming back from System Settings is when the answer has most likely changed.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.isSeen else { return }
+                guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
                 self.refresh()
                 self.onChange()
             }
         }
-        NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
-        NotificationCenter.default.addObserver(forName: .trustChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.catchUp() }
+        for name in [Notification.Name.lookChanged, .trustChanged] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.catchUp() }
+            }
         }
         refresh()
     }
@@ -74,7 +77,7 @@ final class PermissionControl: FlippedView {
     /// Whether there is nothing left to do here.
     var allowed: Bool {
         switch kind {
-        case .microphone: return MicPermission.state == .granted
+        case .microphone: return MicPermission.known.state == .granted
         case .accessibility: return Trust.granted
         case .globe: return Trust.globeKeyUse == 0
         }
@@ -89,10 +92,13 @@ final class PermissionControl: FlippedView {
     func press() {
         switch kind {
         case .microphone:
-            if MicPermission.answer.now() == .unknown {
+            if MicPermission.state == .unknown {
                 MicPermission.request { [weak self] _ in
-                    self?.refresh()
-                    self?.onChange()
+                    MainActor.assumeIsolated {
+                        self?.refresh()
+                        self?.onChange()
+                        NotificationCenter.default.post(name: .trustChanged, object: nil)
+                    }
                 }
             } else {
                 MicPermission.openSystemSettings()
@@ -122,11 +128,11 @@ final class PermissionControl: FlippedView {
         var word = "", colour = Look.accent, press: String?
         switch kind {
         case .microphone:
-            switch MicPermission.state {
+            switch MicPermission.known.state {
             case .granted: word = "Allowed"
             case .unknown: press = "Allow"
             case .denied: (word, colour, press) = ("Not allowed", Look.red, "Open System Settings")
-            // macOS has yet to answer for the first time: it is about to.
+            // macOS has yet to answer for the first time.
             case nil: break
             }
         case .accessibility:
@@ -180,18 +186,11 @@ final class PermissionControl: FlippedView {
 
     private var isSeen: Bool { window?.isVisible == true && !isHiddenOrHasHiddenAncestor }
 
-    /// Shows how things stand now, and tells whoever shows the control when that is something new.
-    private func catchUp() {
+    /// Shows how things stand, and tells whoever shows the control when that is something new.
+    func catchUp() {
         let before = shown
         refresh()
         if shown != before, isSeen { onChange() }
-    }
-
-    /// Looks whether the answer changed, if it can be seen. Also what a check calls in place of the clock.
-    func lookAgain() {
-        guard isSeen else { return }
-        // This one is slow to answer: `.trustChanged` tells when it has something new to say.
-        if kind == .microphone { MicPermission.answer.look() } else { catchUp() }
     }
 
     /// While it can be seen, looks once a second whether the answer changed: macOS does not say when a switch
@@ -204,7 +203,7 @@ final class PermissionControl: FlippedView {
                     timer.invalidate()
                     return
                 }
-                self.lookAgain()
+                if self.isSeen { self.catchUp() }
             }
         }
         RunLoop.main.add(timer, forMode: .common)

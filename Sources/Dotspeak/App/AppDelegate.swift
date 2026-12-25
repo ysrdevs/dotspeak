@@ -20,7 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.wire()
         if DebugTools.runIfAsked() { return }
 
-        // First of all, so that the answers are there by the time something shows them.
+        // So that the answers are there by the time something shows them.
         Setup.look()
         History.shared.load()
         Recordings.shared.load()
@@ -52,9 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Coming back from System Settings is when an answer has most likely changed.
-    func applicationDidBecomeActive(_ notification: Notification) {
-        if launched { Setup.look() }
-    }
+    func applicationDidBecomeActive(_ notification: Notification) { Setup.look() }
 
     /// Whether the app has finished starting. Files it was opened with arrive before that.
     private var launched = false

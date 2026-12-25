@@ -1192,26 +1192,27 @@ enum CoreSelfTest {
         let store = Recordings.shared
         let file = App.home.appendingPathComponent("recordings.json")
         func step(_ share: Double) { store.pretend(Recordings.Work(name: "Standup.m4a", share: share)) }
-        func days() -> [String] { page.heads.map(\.stringValue) }
+        func days() -> [String] { page.heads.sorted { $0.key < $1.key }.map(\.value.stringValue) }
+        func names() -> [String?] { page.live.sorted { $0.key < $1.key }.map { $0.value.recording?.id } }
         step(0.1)
-        let (heads, rows) = (page.heads, page.rows)
+        let (heads, rows) = (page.heads, page.live)
         for share in [0.2, 0.3, 0.4] { step(share) }
         NotificationCenter.default.post(name: Models.changed, object: nil)
-        check(page.heads.elementsEqual(heads, by: ===) && page.rows.elementsEqual(rows, by: ===) && days() == ["TODAY", "YESTERDAY"] && page.working.detail.stringValue == "Writing it down: 40 %" && page.working.bar.share == 0.4,
+        check(heads.count == 2 && rows.count == 3 && page.heads == heads && page.live == rows && days() == ["TODAY", "YESTERDAY"] && page.working.detail.stringValue == "Writing it down: 40 %" && page.working.bar.share == 0.4,
               "recordings page: a step of the one being written moves its row on, and the list is not made again")
 
         HistoryPane.now = { Demo.clock.addingTimeInterval(24 * 3600) }
         step(0.5)
-        check(days().first == "YESTERDAY" && !days().contains("TODAY") && page.rows[0].toolTip?.hasPrefix("Yesterday · ") == true, "recordings page: when the day turns at midnight, the next step says so")
+        check(days().first == "YESTERDAY" && !days().contains("TODAY") && page.live[0]?.toolTip?.hasPrefix("Yesterday · ") == true, "recordings page: when the day turns at midnight, the next step says so")
         HistoryPane.now = { Demo.clock }
         step(0.5)
-        check(days() == ["TODAY", "YESTERDAY"] && page.rows[0].toolTip?.hasPrefix(Words.time(store.entries[0].date)) == true, "recordings page: and a time in words goes with the day")
+        check(days() == ["TODAY", "YESTERDAY"] && page.live[0]?.toolTip?.hasPrefix(Words.time(store.entries[0].date)) == true, "recordings page: and a time in words goes with the day")
         // Half a day away, so that the time is another one wherever this runs.
         let zone = NSTimeZone.default
-        let hour = page.rows[0].time.stringValue
+        let hour = page.live[0]?.time.stringValue
         NSTimeZone.default = TimeZone(secondsFromGMT: zone.secondsFromGMT() + (zone.secondsFromGMT() > 0 ? -11 : 11) * 3600)!
         step(0.55)
-        check(page.rows[0].time.stringValue != hour && page.rows[0].time.stringValue == Words.time(store.entries[0].date), "recordings page: another time zone changes the times at the next step")
+        check(page.live[0]?.time.stringValue != hour && page.live[0]?.time.stringValue == Words.time(store.entries[0].date), "recordings page: another time zone changes the times at the next step")
         NSTimeZone.default = zone
         step(0.55)
 
@@ -1222,24 +1223,104 @@ enum CoreSelfTest {
         try? JSONEncoder().encode(renamed).write(to: file)
         store.load()
         step(0.6)
-        check(page.rows[1].recording == renamed[1] && page.rows[1].meta.stringValue.hasPrefix("Another name.m4a") && page.rows[1] === rows[1], "recordings page: one changed in its place is shown as it is now")
+        check(page.live[1]?.recording == renamed[1] && page.live[1]?.meta.stringValue.hasPrefix("Another name.m4a") == true && page.live[1] === rows[1], "recordings page: one changed in its place is shown as it is now")
 
         window.show(.dictionary)
         store.remove(before[1].id)
         step(0.7)
         window.show(.recordings)
-        check(page.rows.map { $0.recording?.id } == [before[0].id, before[2].id] && page.working.detail.stringValue == "Writing it down: 70 %", "recordings page: one deleted while another page was in front is gone when it is opened again")
+        check(names() == [before[0].id, before[2].id] && page.working.detail.stringValue == "Writing it down: 70 %", "recordings page: one deleted while another page was in front is gone when it is opened again")
         store.remove(before[0].id)
         store.add(before[0])
         step(0.8)
-        check(page.rows.map { $0.recording?.id } == [before[0].id, before[2].id] && page.heads.count == 2 && page.facts.number == "2", "recordings page: and one that goes or comes between two steps is seen at once")
+        check(names() == [before[0].id, before[2].id] && page.heads.count == 2 && page.facts.number == "2", "recordings page: and one that goes or comes between two steps is seen at once")
         store.clear()
         step(0.9)
-        check(page.rows.isEmpty && page.heads.isEmpty && page.clear.isHidden && !page.working.isHidden && page.none.isHidden, "recordings page: cleared while one is written, the list has that one alone")
+        check(page.live.isEmpty && page.heads.isEmpty && page.clear.isHidden && !page.working.isHidden && page.none.isHidden, "recordings page: cleared while one is written, the list has that one alone")
         window.show(.dictionary)
         store.pretend(nil)
         window.show(.recordings)
         check(page.working.isHidden && !page.none.isHidden, "recordings page: and when it is done without a word, nothing")
+        Demo.fillRecordings()
+    }
+
+    /// A list far longer than the window: only what is seen of it is made, and what is seen is right.
+    private static func long(_ page: RecordingsPane, _ window: MainWindow) {
+        let store = Recordings.shared
+        guard let scroll = page.subviews.compactMap({ $0 as? NSScrollView }).first, let list = scroll.documentView else { return check(false, "recordings page: it has a list") }
+        func keep(_ count: Int) {
+            let all = (0..<count).map { Recording(id: "\($0)", date: Demo.clock.addingTimeInterval(Double($0) * -9 * 3600), name: "\($0).m4a", text: "Words of \($0).", seconds: 60, words: 3, model: "m") }
+            try? JSONEncoder().encode(all).write(to: App.home.appendingPathComponent("recordings.json"))
+            store.load()
+            window.show(.recordings)
+            window.root.layoutSubtreeIfNeeded()
+        }
+        func go(_ y: CGFloat) { scroll.contentView.scroll(to: CGPoint(x: 0, y: y)) }
+        func made() -> Int { list.subviews.filter { $0 is RecordingRow }.count }
+        /// Every row and heading that belongs in sight is there, in its place, and says what it should.
+        func right() -> Bool {
+            let seen = scroll.contentView.bounds
+            let lead = HistoryPane.Plan.lead + (page.working.isHidden ? 0 : RecordingRow.height)
+            let rows = page.plan.rows.indices.filter { lead + page.plan.rows[$0] < seen.maxY && lead + page.plan.rows[$0] + RecordingRow.height > seen.minY }
+            let days = page.plan.days.indices.filter { lead + page.plan.days[$0].y < seen.maxY && lead + page.plan.days[$0].y + HistoryPane.Plan.heading > seen.minY }
+            return page.plan.rows.count == store.entries.count && !rows.isEmpty && rows.allSatisfy { index in
+                guard let row = page.live[index] else { return false }
+                return row.recording == store.entries[index] && row.meta.stringValue == RecordingRow.meta(for: store.entries[index]) && !row.isHidden && row.superview === list
+                    && row.frame == CGRect(x: 0, y: lead + page.plan.rows[index], width: seen.width, height: RecordingRow.height)
+            } && days.allSatisfy { page.heads[$0]?.stringValue == page.plan.days[$0].title.uppercased() }
+        }
+        keep(5000)
+        check(right() && made() < 100 && page.heads.count < 100 && list.frame.height > 5000 * RecordingRow.height, "recordings page: with thousands kept, only the rows that can be seen are made")
+        let end = list.frame.height - scroll.contentView.bounds.height
+        var held = true
+        for y in stride(from: CGFloat(0), through: 3000, by: 37) { go(y); held = held && right() }
+        for y in [end / 2, end, 41, end / 3, 0, end / 2] { go(y); held = held && right() }
+        check(held && made() < 100, "recordings page: wherever it is scrolled to, the right ones are in their places, and no more are made")
+
+        // The Mac asks for more than is seen when it has time, and scrolls as far as it is told there is.
+        let few = made()
+        list.prepareContent(in: list.bounds)
+        let more = made()
+        for _ in 0..<20 { list.prepareContent(in: list.bounds) }
+        let ready = list.preparedContentRect
+        check(more > few && more - few <= 8 && made() < 100 && ready.height > scroll.contentView.bounds.height * 2 && ready.height <= scroll.contentView.bounds.height * 3 + 1
+              && page.plan.rows.indices.allSatisfy { !CGRect(x: 0, y: HistoryPane.Plan.lead + page.plan.rows[$0], width: 9, height: RecordingRow.height).intersects(ready) || page.live[$0] != nil }, "recordings page: more is made ready ahead of a scroll, a few rows at a time and never the whole list")
+
+        store.pretend(Recordings.Work(name: "Standup.m4a", share: 0.1))
+        let (rows, place) = (page.live, scroll.contentView.bounds.origin)
+        for share in [0.2, 0.3] { store.pretend(Recordings.Work(name: "Standup.m4a", share: share)) }
+        check(page.live == rows && right() && scroll.contentView.bounds.origin == place, "recordings page: a step of the one being written moves nothing that is seen")
+        store.remove("0")
+        held = right()
+        store.add(Recording(id: "new", date: Demo.clock, name: String(repeating: "A long name ", count: 60) + ".m4a", text: "New.", seconds: 1, words: 1, model: "m"))
+        check(held && right() && scroll.contentView.bounds.origin == place, "recordings page: nor does one that goes or comes far above, and the list stays where it was scrolled to")
+        go(0)
+        check(right() && page.live[0]?.recording?.id == "new" && (page.live[0]?.text.frame.width ?? 0) >= 60, "recordings page: a very long name leaves room for the words")
+        store.pretend(nil)
+
+        let size = window.window.frame.size
+        held = true
+        for next in [MainWindow.smallest, CGSize(width: 2400, height: 1500), size] {
+            window.window.setContentSize(next)
+            window.root.layoutSubtreeIfNeeded()
+            held = held && right()
+            go(end / 2)
+            held = held && right()
+        }
+        check(held, "recordings page: and in a small window and a large one")
+
+        page.live.values.first?.copy.action?()
+        go(0)
+        check(right() && !page.live.values.contains { $0.ticked }, "recordings page: a tick on one row's button is never seen on another's")
+
+        // What an assistive app is told: every one, from top to bottom, whether it can be seen or not.
+        keep(90)
+        let before = made()
+        let told = (list.accessibilityChildren() ?? []).compactMap { ($0 as? NSAccessibilityProtocol)?.accessibilityValue() as? String }
+        check(before < 90 && told.filter { $0.hasPrefix("Words of") } == store.entries.map(\.text) && told.filter { $0 == "TODAY" || $0 == "YESTERDAY" } == ["TODAY", "YESTERDAY"] && page.live.count == 90, "recordings page: VoiceOver is told of the whole list, in its order")
+        go(500)
+        store.remove("3")
+        check(page.live.count == 89 && right(), "recordings page: and once it has asked, of every change to it")
         Demo.fillRecordings()
     }
 
@@ -1390,21 +1471,22 @@ enum CoreSelfTest {
         window.show(.recordings)
         root.layoutSubtreeIfNeeded()
         let page = root.recordings
-        check(page.rows.count == 3 && page.rows[0].recording?.name == "Planning call.m4a" && page.rows[0].text.stringValue.hasPrefix("Thanks for joining.") && !page.rows[0].text.stringValue.contains("\n"), "recordings page: they are listed, newest first, each by how it begins")
+        check(page.live.count == 3 && page.live[0]?.recording?.name == "Planning call.m4a" && page.live[0]?.text.stringValue.hasPrefix("Thanks for joining.") == true && page.live[0]?.text.stringValue.contains("\n") == false, "recordings page: they are listed, newest first, each by how it begins")
         check(page.facts.stringValue == "3 kept, on this Mac only" && !page.clear.isHidden && page.none.isHidden && root.sidebar.rows[1].count.stringValue == "3", "recordings page: it says how many are kept, and so does the side bar")
         check(page.card.face.title == "Drop a recording or a video here" && page.card.choose.title == "Choose a File…" && !page.card.choose.isHidden && root.board.word == "DROP A FILE" && page.working.isHidden, "recordings page: the display says what to do, and its button chooses one")
-        check(page.rows[0].meta.stringValue == "Planning call.m4a · 24 min 5 s" && (page.rows[0].toolTip ?? "").hasSuffix("Planning call.m4a · 3,412 words · 24 min 5 s"), "recordings page: a row says the file and how long it runs, and the rest when pointed at")
+        check(page.live[0]?.meta.stringValue == "Planning call.m4a · 24 min 5 s" && (page.live[0]?.toolTip ?? "").hasSuffix("Planning call.m4a · 3,412 words · 24 min 5 s"), "recordings page: a row says the file and how long it runs, and the rest when pointed at")
         check(page.menu(for: Recordings.shared.entries[0]).items.map(\.title) == ["Open", "Copy", "", "Save As", "", "Delete"] && page.menu(for: Recordings.shared.entries[0]).items[3].submenu?.items.count == 13, "recordings page: one can be opened, copied, saved in every way, and deleted")
-        page.rows[1].copy.action?()
+        page.live[1]?.copy.action?()
         check(Typist.board.string(forType: .string) == Demo.recorded[1].text, "recordings page: its button copies all of it")
         Recordings.shared.pretend(Recordings.Work(name: "Standup.m4a", share: 0.42))
         check(!page.working.isHidden && page.working.name.stringValue == "Standup.m4a" && page.working.detail.stringValue == "Writing it down: 42 %" && !page.card.other.isHidden && page.card.other.title == "Stop" && page.card.choose.isHidden, "recordings page: the one being written heads the list, and the button stops it")
         Recordings.shared.pretend(nil)
         check(page.card.face.title == "Drop a recording or a video here" && page.working.isHidden && !page.card.choose.isHidden, "recordings page: and goes back when it is done")
         written(page, window)
+        long(page, window)
 
         let reader = RecordingWindow.shared
-        page.rows[0].onOpen(Recordings.shared.entries[0])
+        page.live[0]?.onOpen(Recordings.shared.entries[0])
         check(reader.isOpen && reader.title.stringValue == "Planning call.m4a" && reader.words.string == Demo.recorded[0].text && reader.save.title == "Save As…", "recording: a click opens its words in a window of their own")
         check(RecordingWindow.starts(of: Recordings.shared.entries[0]) == [0, 6, 12, 18] && reader.words.stamps == ["0:00", "0:06", "0:12", "0:18"] && RecordingWindow.starts(of: Recording(date: Demo.clock, name: "a", text: "One.\n\nTwo.", seconds: 3, words: 2, model: "m")).isEmpty,
               "recording: each paragraph has the time it begins at beside it, where the times are known")
@@ -1429,11 +1511,11 @@ enum CoreSelfTest {
         board.releaseGlobally()
         check(sound && !text && !nothing, "recordings page: the window takes a drop that has a sound file or a film in it, and no other")
 
-        let lasts = page.rows[2]
-        page.rows[0].delete.action?()
-        check(Recordings.shared.entries.count == 2 && page.rows.count == 2 && page.rows[1] === lasts, "recordings page: one can be deleted, and the others keep their rows")
+        let lasts = page.live[2]
+        page.live[0]?.delete.action?()
+        check(Recordings.shared.entries.count == 2 && page.live.count == 2 && page.live[1] === lasts && lasts != nil, "recordings page: one can be deleted, and the others keep their rows")
         page.confirmClear()
-        check(Recordings.shared.entries.isEmpty && page.rows.isEmpty && page.clear.isHidden && !page.none.isHidden && page.facts.stringValue == "The words are kept here, and the file is left as it is.", "recordings page: clearing leaves nothing but the way to begin")
+        check(Recordings.shared.entries.isEmpty && page.live.isEmpty && page.clear.isHidden && !page.none.isHidden && page.facts.stringValue == "The words are kept here, and the file is left as it is.", "recordings page: clearing leaves nothing but the way to begin")
         DropHead.pretendedWriter = nil
 
         window.show(.dictionary)

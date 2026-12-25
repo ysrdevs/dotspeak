@@ -201,6 +201,8 @@ final class RecordingRow: HoverView {
     private let rule = Make.rule()
     private(set) var recording: Recording?
     private var today: Today?
+    /// Its button has a tick on it, or had: another recording's row must not begin with one.
+    private(set) var ticked = false
     var onOpen: (Recording) -> Void = { _ in }
     var onMenu: (Recording, NSEvent, NSView) -> Void = { _, _, _ in }
 
@@ -218,6 +220,7 @@ final class RecordingRow: HoverView {
             guard let self, let recording = self.recording else { return }
             Typist.copy(recording.text)
             self.copy.confirm()
+            self.ticked = true
         }
         save.action = { [weak self] in
             guard let self, let recording = self.recording else { return }
@@ -241,15 +244,14 @@ final class RecordingRow: HoverView {
         "\(recording.name) · \(Words.length(recording.seconds))"
     }
 
-    func set(_ recording: Recording, now: Date) {
-        let today = Today(now)
+    func set(_ recording: Recording, today: Today) {
         guard recording != self.recording || today != self.today else { return }
         (self.recording, self.today) = (recording, today)
         time.stringValue = Words.time(recording.date)
         // Its beginning is enough to know it by.
         text.stringValue = String(recording.text.prefix(400)).replacingOccurrences(of: "\n\n", with: " ¶ ")
         meta.stringValue = Self.meta(for: recording)
-        let facts = Self.facts(for: recording, now: now)
+        let facts = Self.facts(for: recording, now: today.start)
         toolTip = facts
         setAccessibilityLabel("\(recording.name). \(facts)")
         needsLayout = true
@@ -292,6 +294,24 @@ final class RecordingRow: HoverView {
     }
 }
 
+/// The list of the recordings page. The Mac asks for more of it than is seen while there is time, so that a scroll
+/// finds it there, and is told how much of that there is.
+final class RecordingList: FlippedView {
+    var onPrepare: (CGRect) -> CGRect = { $0 }
+    /// Called when an assistive app asks what is in the list.
+    var onAsk: () -> Void = {}
+
+    override func prepareContent(in rect: NSRect) {
+        super.prepareContent(in: onPrepare(rect))
+    }
+
+    /// From top to bottom, whatever order the rows were made in.
+    override func accessibilityChildren() -> [Any]? {
+        onAsk()
+        return NSAccessibility.unignoredChildren(from: subviews.filter { !$0.isHidden }.sorted { $0.frame.minY < $1.frame.minY })
+    }
+}
+
 /// The recordings page: a place to drop a sound file or a film, and every one that was written down, a day
 /// at a time.
 @MainActor
@@ -301,13 +321,24 @@ final class RecordingsPane: Page {
     var facts: Readout { card.kept }
     let clear = TextButton("Clear")
     private let scroll: NSScrollView
-    private let list = FlippedView()
+    private let list = RecordingList()
     let working = WorkRow()
     let none = Make.label("Nothing written down yet", size: 20, weight: .semibold, color: Look.text)
     let how = Make.label("Drop a sound file or a video anywhere on this window.", size: 13, color: Look.secondary)
-    private(set) var rows: [RecordingRow] = []
-    private var plan = HistoryPane.Plan()
-    private(set) var heads: [NSTextField] = []
+    /// Only the rows that can be seen exist, by where in the list they are: a long one costs nothing to open.
+    private(set) var live: [Int: RecordingRow] = [:]
+    /// The headings that can be seen, by which day they are.
+    private(set) var heads: [Int: NSTextField] = [:]
+    /// Where each recording and each day's heading goes, under `lead`.
+    private(set) var plan = HistoryPane.Plan()
+    /// The room above the first heading, with the row of the one being written in it.
+    private var lead = HistoryPane.Plan.lead
+    /// The rows of a moment ago, by the recording they show, while the list is made again.
+    private var spare: [String: RecordingRow] = [:]
+    /// Rows that went out of sight, hidden, for whichever recording comes into it next.
+    private var idle: [RecordingRow] = []
+    /// Set once an assistive app has asked: from then on every row exists, so that it is told of the whole list.
+    private var whole = false
 
     /// All that the list says, and whether one being written heads it.
     private struct Listed: Equatable {
@@ -322,12 +353,22 @@ final class RecordingsPane: Page {
     override init(frame: CGRect) {
         scroll = Page.scroller(list)
         super.init(frame: frame)
+        scroll.contentView.postsBoundsChangedNotifications = true
         none.alignment = .center
         how.alignment = .center
         for view in [card, scroll, none, how] as [NSView] { addSubview(view) }
         list.addSubview(working)
         list.addSubview(clear)
+        list.onPrepare = { [weak self] in self?.prepare($0) ?? $0 }
+        list.onAsk = { [weak self] in
+            guard let self, !self.whole else { return }
+            self.whole = true
+            self.place()
+        }
         clear.action = { [weak self] in self?.confirmClear() }
+        NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.place() }
+        }
         for name in [Recordings.changed, Models.changed] {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { if self?.isHidden == false { self?.refresh() } }
@@ -348,6 +389,7 @@ final class RecordingsPane: Page {
         // is made again only when it has something else to say.
         let now = Listed(entries: entries, busy: busy, today: Today(HistoryPane.now()))
         guard now != listed else { return }
+        let (old, oldPlan, oldLead) = (listed?.entries ?? [], plan, lead)
         listed = now
         working.isHidden = !busy
         clear.isHidden = empty
@@ -355,48 +397,115 @@ final class RecordingsPane: Page {
         none.isHidden = !empty || busy
         how.isHidden = !empty || busy
         plan = HistoryPane.Plan(dates: entries.map(\.date), row: RecordingRow.height, now: HistoryPane.now())
-        heads.forEach { $0.removeFromSuperview() }
-        heads = plan.days.map { day in
-            let label = Make.heading(day.title)
-            list.addSubview(label)
-            return label
-        }
+        // The one being written is at the head of the list, above the days.
+        lead = HistoryPane.Plan.lead + (busy ? RecordingRow.height : 0)
+        heads.values.forEach { $0.removeFromSuperview() }
+        heads = [:]
 
         // A recording that is still there keeps its row, so that it can travel to its new place.
         let moving = Motion.on && window != nil
-        var spare = Dictionary(rows.compactMap { row in row.recording.map { ($0.id, row) } }, uniquingKeysWith: { first, _ in first })
-        let was = spare.mapValues(\.frame)
-        var fresh: [RecordingRow] = []
-        rows = entries.map { recording in
-            if let row = spare.removeValue(forKey: recording.id) {
-                row.set(recording, now: HistoryPane.now())
-                return row
-            }
-            let row = RecordingRow()
-            row.onOpen = { RecordingWindow.shared.open($0) }
-            row.onMenu = { [weak self] recording, event, view in
-                guard let self else { return }
-                NSMenu.popUpContextMenu(self.menu(for: recording), with: event, for: view)
-            }
-            row.set(recording, now: HistoryPane.now())
-            list.addSubview(row)
-            fresh.append(row)
-            return row
+        var was: [String: CGRect] = [:]
+        for row in live.values {
+            guard let id = row.recording?.id else { continue }
+            spare.updateValue(row, forKey: id)?.removeFromSuperview()
+            was[id] = row.frame
         }
-        for row in spare.values {
-            if moving { Motion.remove(row) } else { row.removeFromSuperview() }
-        }
+        live = [:]
         needsLayout = true
         layoutSubtreeIfNeeded()
-        guard moving else { return }
-        for row in rows {
+        for (id, row) in spare {
+            if moving, !entries.contains(where: { $0.id == id }) { Motion.remove(row) } else { row.removeFromSuperview() }
+        }
+        spare = [:]
+        // Nothing that was deleted is kept on a row nobody sees.
+        idle.forEach { $0.removeFromSuperview() }
+        idle = []
+        guard moving, !old.isEmpty || entries.count == 1 else { return }
+        // A list that has become shorter can show a place that was out of sight: what was there is seen to go.
+        let seen = scroll.isHidden ? .zero : scroll.contentView.bounds
+        for (index, y) in oldPlan.rows.enumerated() where oldLead + y < seen.maxY && oldLead + y + RecordingRow.height > seen.minY {
+            let gone = old[index]
+            guard was[gone.id] == nil, !entries.contains(where: { $0.id == gone.id }) else { continue }
+            let row = make()
+            row.set(gone, today: now.today)
+            row.frame = CGRect(x: 0, y: oldLead + y, width: list.bounds.width, height: RecordingRow.height)
+            row.layoutSubtreeIfNeeded()
+            Motion.remove(row)
+        }
+        for row in live.values {
             guard let id = row.recording?.id else { continue }
             if let old = was[id] {
                 Motion.travel(row, from: old)
-            } else if fresh.contains(where: { $0 === row }), !was.isEmpty || entries.count == 1 {
+            } else if let index = old.firstIndex(where: { $0.id == id }) {
+                // It was in the list, too far off to be seen.
+                Motion.travel(row, from: row.frame.offsetBy(dx: 0, dy: oldLead + oldPlan.rows[index] - row.frame.minY))
+            } else {
                 Motion.enter(row, from: -8, after: 0.1)
             }
         }
+    }
+
+    /// Makes ready some of what the Mac asks for: a few rows at a time, which nobody notices, and no more than a
+    /// window's height above and below what is seen.
+    private func prepare(_ wanted: CGRect) -> CGRect {
+        let seen = scroll.contentView.bounds
+        let ready = list.preparedContentRect.intersects(seen) ? list.preparedContentRect.union(seen) : seen
+        let next = wanted.intersection(ready.insetBy(dx: 0, dy: -4 * RecordingRow.height)).intersection(seen.insetBy(dx: 0, dy: -seen.height)).union(seen)
+        place(in: next)
+        return next
+    }
+
+    /// Makes the rows that can be seen, or are about to be, and lets go of the ones that cannot.
+    private func place(in coming: CGRect? = nil) {
+        guard let listed else { return }
+        let tall = RecordingRow.height
+        // A little more than can be seen, and all that was made ready round it.
+        var area = scroll.contentView.bounds.insetBy(dx: 0, dy: -2 * tall)
+        let ready = coming ?? list.preparedContentRect
+        if ready.intersects(area) { area = area.union(ready) }
+        func seen(_ y: CGFloat, _ height: CGFloat) -> Bool { whole || y + lead + height > area.minY && y + lead < area.maxY }
+        let wide = list.bounds.width
+        for (index, day) in plan.days.enumerated() {
+            guard seen(day.y, HistoryPane.Plan.heading) else {
+                heads.removeValue(forKey: index)?.removeFromSuperview()
+                continue
+            }
+            let head = heads[index] ?? Make.heading(day.title)
+            head.frame = CGRect(x: Look.edge, y: lead + day.y + 8, width: wide - Look.edge * 2 - 80, height: 14)
+            guard heads[index] == nil else { continue }
+            heads[index] = head
+            list.addSubview(head)
+        }
+        for index in Array(live.keys) where !seen(plan.rows[index], tall) {
+            if let row = live.removeValue(forKey: index) { rest(row) }
+        }
+        for (index, y) in plan.rows.enumerated() where seen(y, tall) {
+            let row = live[index] ?? spare.removeValue(forKey: listed.entries[index].id) ?? idle.popLast() ?? make()
+            row.frame = CGRect(x: 0, y: lead + y, width: wide, height: tall)
+            guard live[index] == nil else { continue }
+            live[index] = row
+            row.set(listed.entries[index], today: listed.today)
+            row.isHidden = false
+        }
+    }
+
+    /// Puts a row that went out of sight aside. One the pointer is on, or that has a tick on it, is let go of.
+    private func rest(_ row: RecordingRow) {
+        guard !row.hovering, !row.ticked else { return row.removeFromSuperview() }
+        row.layer?.removeAllAnimations()
+        row.isHidden = true
+        idle.append(row)
+    }
+
+    private func make() -> RecordingRow {
+        let row = RecordingRow()
+        row.onOpen = { RecordingWindow.shared.open($0) }
+        row.onMenu = { [weak self] recording, event, view in
+            guard let self else { return }
+            NSMenu.popUpContextMenu(self.menu(for: recording), with: event, for: view)
+        }
+        list.addSubview(row)
+        return row
     }
 
     func menu(for recording: Recording) -> NSMenu {
@@ -439,21 +548,10 @@ final class RecordingsPane: Page {
         placeHead()
         card.frame = CGRect(x: Look.edge, y: stripTop, width: bounds.width - Look.edge * 2, height: strip)
         scroll.frame = CGRect(x: 0, y: top, width: bounds.width, height: max(bounds.height - top, 0))
-        // The one being written is at the head of the list, above the days.
-        var lead: CGFloat = 0
-        if !working.isHidden {
-            working.frame = CGRect(x: 0, y: 10, width: bounds.width, height: RecordingRow.height)
-            lead = 10 + RecordingRow.height - 10
-        }
-        lead += HistoryPane.Plan.lead
-        for (index, head) in heads.enumerated() where index < plan.days.count {
-            head.frame = CGRect(x: Look.edge, y: lead + plan.days[index].y + 8, width: bounds.width - Look.edge * 2 - 80, height: 14)
-        }
+        working.frame = CGRect(x: 0, y: 10, width: bounds.width, height: RecordingRow.height)
         clear.frame = CGRect(x: bounds.width - Look.edge - clear.fitting, y: lead + 7, width: clear.fitting, height: TextButton.height)
-        for (index, row) in rows.enumerated() where index < plan.rows.count {
-            row.frame = CGRect(x: 0, y: lead + plan.rows[index], width: bounds.width, height: RecordingRow.height)
-        }
         list.frame = CGRect(x: 0, y: 0, width: bounds.width, height: max(lead + plan.height + 16, scroll.frame.height))
+        place()
         let y = max(((bounds.height - top - 60) / 2).rounded(), 12) + top
         none.frame = CGRect(x: 0, y: y, width: bounds.width, height: 26)
         how.frame = CGRect(x: 16, y: y + 32, width: bounds.width - 32, height: 18)

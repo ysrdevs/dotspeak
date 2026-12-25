@@ -614,6 +614,7 @@ final class RecordingWindow: NSObject, NSWindowDelegate {
     }
 
     func open(_ recording: Recording) {
+        let recording = Recordings.shared.whole(recording)
         self.recording = recording
         title.stringValue = recording.name
         facts.stringValue = [Words.when(recording.date, now: HistoryPane.now()), "Written down by \(recording.model)"].joined(separator: " · ")

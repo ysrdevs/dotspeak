@@ -305,7 +305,7 @@ enum ServeSelfTest {
         store.take([film, sound])
         check(store.work?.name == "the plan.mov" && store.work?.share == nil && store.waiting.count == 1, "recordings: the first of two is begun, and the other waits")
         for _ in 0..<2400 where store.work != nil || !store.waiting.isEmpty { try? await Task.sleep(nanoseconds: 50_000_000) }
-        let kept = store.entries
+        let kept = store.entries.map(store.whole)
         let one = kept.last
         note(String(format: "%@: a video and a sound file of %.0f s each written down in %.2f s: %@", engine.apiName, length, Date().timeIntervalSince(began), String((one?.text ?? "").prefix(80))))
         check(kept.map(\.name) == ["the plan.wav", "the plan.mov"] && store.problem == nil, "recordings: both are written down, one after the other, newest first")

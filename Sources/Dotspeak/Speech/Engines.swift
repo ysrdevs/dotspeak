@@ -457,10 +457,13 @@ final class Models: NSObject {
         defer { try? handle.close() }
         var hash = SHA256()
         var size: Int64 = 0
-        while let piece = try? handle.read(upToCount: 1 << 20), !piece.isEmpty {
+        // Each piece is let go of before the next is read: otherwise the whole file is in memory by the end.
+        while autoreleasepool(invoking: {
+            guard let piece = try? handle.read(upToCount: 1 << 20), !piece.isEmpty else { return false }
             hash.update(data: piece)
             size += Int64(piece.count)
-        }
+            return true
+        }) {}
         return size == file.size && hash.finalize().map { String(format: "%02x", $0) }.joined() == file.sha256
     }
 }

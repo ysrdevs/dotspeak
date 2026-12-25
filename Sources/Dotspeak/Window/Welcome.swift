@@ -4,8 +4,16 @@ import AppKit
 @MainActor
 enum Setup {
     /// The microphone is needed for everything; the other permission only for the held key and for typing.
+    /// Until macOS has said how the microphone stands, nothing is said to be missing.
     static var missing: Bool {
-        MicPermission.state != .granted || (Preferences.shared.holdKey != .none && !Trust.granted)
+        (MicPermission.state ?? .granted) != .granted || (Preferences.shared.holdKey != .none && !Trust.granted)
+    }
+
+    /// Asks macOS again how things stand, without waiting: it never says when a switch was flipped in System
+    /// Settings. `.trustChanged` tells when something is different.
+    static func look() {
+        MicPermission.answer.look()
+        LoginItem.answer.look()
     }
 }
 
@@ -47,15 +55,16 @@ final class PermissionControl: FlippedView {
         // Coming back from System Settings is when the answer has most likely changed.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
+                guard let self, self.isSeen else { return }
                 self.refresh()
                 self.onChange()
             }
         }
-        for name in [Notification.Name.lookChanged, .trustChanged] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refresh() }
-            }
+        NotificationCenter.default.addObserver(forName: .lookChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        NotificationCenter.default.addObserver(forName: .trustChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.catchUp() }
         }
         refresh()
     }
@@ -80,13 +89,10 @@ final class PermissionControl: FlippedView {
     func press() {
         switch kind {
         case .microphone:
-            if MicPermission.state == .unknown {
+            if MicPermission.answer.now() == .unknown {
                 MicPermission.request { [weak self] _ in
-                    MainActor.assumeIsolated {
-                        self?.refresh()
-                        self?.onChange()
-                        NotificationCenter.default.post(name: .trustChanged, object: nil)
-                    }
+                    self?.refresh()
+                    self?.onChange()
                 }
             } else {
                 MicPermission.openSystemSettings()
@@ -120,6 +126,8 @@ final class PermissionControl: FlippedView {
             case .granted: word = "Allowed"
             case .unknown: press = "Allow"
             case .denied: (word, colour, press) = ("Not allowed", Look.red, "Open System Settings")
+            // macOS has yet to answer for the first time: it is about to.
+            case nil: break
             }
         case .accessibility:
             if Trust.granted { word = "Allowed" } else { press = Trust.requests > 0 ? "Open System Settings" : "Allow" }
@@ -170,6 +178,22 @@ final class PermissionControl: FlippedView {
         refresh()
     }
 
+    private var isSeen: Bool { window?.isVisible == true && !isHiddenOrHasHiddenAncestor }
+
+    /// Shows how things stand now, and tells whoever shows the control when that is something new.
+    private func catchUp() {
+        let before = shown
+        refresh()
+        if shown != before, isSeen { onChange() }
+    }
+
+    /// Looks whether the answer changed, if it can be seen. Also what a check calls in place of the clock.
+    func lookAgain() {
+        guard isSeen else { return }
+        // This one is slow to answer: `.trustChanged` tells when it has something new to say.
+        if kind == .microphone { MicPermission.answer.look() } else { catchUp() }
+    }
+
     /// While it can be seen, looks once a second whether the answer changed: macOS does not say when a switch
     /// is flipped. Asking what the answer is never brings up a question.
     private func watchAnswer() {
@@ -180,10 +204,7 @@ final class PermissionControl: FlippedView {
                     timer.invalidate()
                     return
                 }
-                guard self.window?.isVisible == true, !self.isHiddenOrHasHiddenAncestor else { return }
-                let before = self.shown
-                self.refresh()
-                if self.shown != before { self.onChange() }
+                self.lookAgain()
             }
         }
         RunLoop.main.add(timer, forMode: .common)

@@ -6,44 +6,59 @@ import CoreAudio
 import os
 
 /// Whether macOS lets this app use a microphone. In a scratch home macOS is never asked.
+@MainActor
 enum MicPermission {
-    enum State: String {
+    enum State: String, Sendable {
         case granted, denied
         /// The user has not been asked yet.
         case unknown
     }
 
     /// Debug: in a scratch home DOTSPEAK_MIC=denied or unknown stands in for macOS's answer.
-    nonisolated(unsafe) private static var pretended: State? = App.scratchHome == nil ? nil : State(rawValue: App.environment["DOTSPEAK_MIC"] ?? "granted") ?? .granted
-    /// How many times macOS was asked to put its question. For checks.
-    nonisolated(unsafe) private(set) static var requests = 0
-
-    static func pretend(_ state: State) {
-        guard App.scratchHome != nil else { return }
-        pretended = state
-    }
-
-    static var state: State {
-        if let pretended { return pretended }
+    static let answer = Answer<State>(pretended: App.scratchHome == nil ? nil : State(rawValue: App.environment["DOTSPEAK_MIC"] ?? "granted") ?? .granted) {
         switch AVCaptureDevice.authorizationStatus(for: .audio) {
         case .authorized: return .granted
         case .denied, .restricted: return .denied
         default: return .unknown
         }
     }
+    /// How many times macOS was asked to put its question. For checks.
+    private(set) static var requests = 0
+
+    static func pretend(_ state: State, noticed: Bool = true) {
+        answer.pretend(state, noticed: noticed)
+    }
+
+    /// What macOS last said, for whoever draws: asking it can take longer than a frame. Nil for the first moment
+    /// of a run.
+    static var state: State? { answer.last }
+
+    /// Whether the microphone may be opened now. A yes from before is taken at its word and looked at again
+    /// meanwhile: `gone` is called if it no longer holds. Any other answer is asked for afresh, so that nobody is
+    /// turned away who has just allowed it in System Settings.
+    static func toListen(gone: @escaping @MainActor @Sendable () -> Void) -> State {
+        guard state == .granted else { return answer.now() }
+        answer.look { if $0 != .granted { gone() } }
+        return .granted
+    }
 
     /// Has macOS put its question to the user. `done` hears the answer on the main thread.
-    static func request(_ done: @escaping (Bool) -> Void) {
+    static func request(_ done: @escaping @MainActor @Sendable (Bool) -> Void) {
         requests += 1
-        if pretended != nil {
-            if pretended == .unknown { pretended = .granted }
-            let granted = pretended == .granted
-            DispatchQueue.main.async { done(granted) }
+        let heard: @Sendable (Bool) -> Void = { granted in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    answer.learn(granted ? .granted : .denied)
+                    done(granted)
+                }
+            }
+        }
+        if let pretended = answer.pretended {
+            if pretended == .unknown { answer.pretend(.granted, noticed: false) }
+            heard(answer.pretended == .granted)
             return
         }
-        AVCaptureDevice.requestAccess(for: .audio) { granted in
-            DispatchQueue.main.async { done(granted) }
-        }
+        AVCaptureDevice.requestAccess(for: .audio, completionHandler: heard)
     }
 
     static func openSystemSettings() {

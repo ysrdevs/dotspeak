@@ -5,7 +5,7 @@ import ServiceManagement
 /// the switch; looking at it changes nothing and asks the user nothing.
 @MainActor
 enum LoginItem {
-    enum State: Equatable {
+    enum State: Equatable, Sendable {
         case off
         case on
         /// Asked for, and waiting for the user to allow it in System Settings.
@@ -28,8 +28,7 @@ enum LoginItem {
         }
     }()
 
-    static var state: State {
-        if let pretended { return pretended }
+    static let answer = Answer<State>(pretended: pretended) {
         switch SMAppService.mainApp.status {
         case .enabled: return .on
         case .requiresApproval: return .needsApproval
@@ -37,12 +36,16 @@ enum LoginItem {
         }
     }
 
+    /// What macOS last said, for whoever draws. Off for the first moment of a run.
+    static var state: State { answer.last ?? .off }
+
     /// Adds the app to the login items or takes it out. Returns what went wrong, in words, or nil.
     @discardableResult
     static func set(_ on: Bool) -> String? {
         requests += 1
         // A test run lives in a scratch folder and must leave the real list alone, whatever it clicks.
         guard App.scratchHome == nil else { return "Not changed in a test run" }
+        defer { answer.now() }
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             return nil

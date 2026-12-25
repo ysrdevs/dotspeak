@@ -32,6 +32,7 @@ final class MicTest {
     static var length: TimeInterval = 10
     /// Under this, what came was silence: a quiet room is well over it.
     static let silence: Float = 0.05
+    private static let notAllowed = "Allow it in System Settings"
 
     private let queue = DispatchQueue(label: "com.ysr.dotspeak.mictest", qos: .userInitiated)
     /// Used on the queue only.
@@ -62,22 +63,20 @@ final class MicTest {
 
     func begin() {
         guard !isRunning, Dictation.shared.state == .idle else { return }
-        switch MicPermission.state {
+        let mine = run + 1
+        switch MicPermission.toListen(gone: { [weak self] in if self?.run == mine { self?.end(.failed(Self.notAllowed)) } }) {
         case .granted:
             break
         case .unknown:
             MicPermission.request { [weak self] granted in
-                MainActor.assumeIsolated {
-                    NotificationCenter.default.post(name: .trustChanged, object: nil)
-                    if granted { self?.begin() } else { self?.state = .failed("macOS has not allowed it") }
-                }
+                if granted { self?.begin() } else { self?.state = .failed("macOS has not allowed it") }
             }
             return
         case .denied:
-            state = .failed("Allow it in System Settings")
+            state = .failed(Self.notAllowed)
             return
         }
-        run += 1
+        run = mine
         let run = run
         loudest = 0
         began = Date()

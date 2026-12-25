@@ -41,6 +41,8 @@ enum CoreSelfTest {
         history()
         recordings()
         pages()
+        await answers()
+        await permissions()
         return SelfTest.finish()
     }
 
@@ -1573,5 +1575,186 @@ enum CoreSelfTest {
         check(AppMenu.hint == "Or hold fn in any app and speak", "menu: it says which key to hold")
         check(StatusItemController.shared.item == nil && StatusItemController.icon().isTemplate, "menu: no item is put in the menu bar in a test run")
         check(LoginItem.requests == asked.2, "window: the login items were never touched")
+    }
+
+    // MARK: What macOS allows
+
+    /// Waits for something that comes in its own time, for two seconds at most.
+    private static func until(_ come: () -> Bool) async -> Bool {
+        for _ in 0..<200 where !come() { await wait(0.01) }
+        return come()
+    }
+
+    /// How an answer of macOS's is kept, with a question of the check's own in macOS's place.
+    private static func answers() async {
+        final class Stand: @unchecked Sendable {
+            private let lock = NSLock()
+            private var says = 1, main = false, held = false
+            let gate = DispatchSemaphore(value: 0)
+            func set(_ says: Int, held: Bool = false) { lock.withLock { self.says = says; self.held = held } }
+            var onMain: Bool { lock.withLock { main } }
+            func ask() -> Int {
+                let (says, held) = lock.withLock { main = main || Thread.isMainThread; return (self.says, self.held) }
+                if held { gate.wait() }
+                return says
+            }
+        }
+        let stand = Stand()
+        let answer = Answer<Int>(pretended: nil) { stand.ask() }
+        var told = 0
+        let ear = NotificationCenter.default.addObserver(forName: .trustChanged, object: nil, queue: nil) { _ in MainActor.assumeIsolated { told += 1 } }
+        defer { NotificationCenter.default.removeObserver(ear) }
+        check(answer.last == nil, "answers: nothing is said before macOS has answered")
+        answer.look()
+        check(answer.last == nil && answer.waits == 0, "answers: looking does not wait")
+        let came = await until { answer.last == 1 }
+        check(came && told == 1 && !stand.onMain, "answers: macOS is asked off the main thread, and the first answer is told")
+        var heard = 0
+        answer.look { heard = $0 }
+        _ = await until { heard == 1 }
+        check(heard == 1 && told == 1, "answers: the same answer again is told to nobody but the one who asked")
+        stand.set(2)
+        answer.look()
+        let changed = await until { answer.last == 2 }
+        check(changed && told == 2, "answers: another answer is told")
+
+        // macOS is slow, and is asked over and over meanwhile.
+        stand.set(3, held: true)
+        let before = answer.looks
+        for _ in 0..<100 { answer.look() }
+        check(answer.looks == before + 2 && answer.last == 2, "answers: looks do not pile up behind a slow one")
+        // The user answers macOS's question while the looks are under way.
+        answer.learn(4)
+        stand.set(3)
+        stand.gate.signal()
+        stand.gate.signal()
+        await wait(0.2)
+        check(answer.last == 4 && told == 3, "answers: a look from before does not undo what was learned since")
+        check(answer.now() == 3 && answer.last == 3 && answer.waits == 1 && stand.onMain, "answers: when it matters at once, macOS is asked and waited for")
+    }
+
+    private static func permissions() async {
+        let mic = MicPermission.answer, login = LoginItem.answer
+        let window = MainWindow.shared, root = window.root, menus = StatusItemController.shared
+        let dictation = Dictation.shared
+        let asked = (MicPermission.requests, Trust.requests, LoginItem.requests)
+        Preferences.shared.welcomed = true
+        Preferences.shared.holdKey = .fn
+        Trust.pretend(true)
+        MicPermission.pretend(.granted)
+        login.pretend(.off, noticed: true)
+        func titles(_ menu: NSMenu) -> [String] { menu.items.map(\.title) }
+        func opensAtLogin(_ menu: NSMenu) -> Bool { menu.items.contains { $0.title == "Open at Login" && $0.state == .on } }
+
+        // Nothing that draws waits for macOS.
+        let waits = (mic.waits, login.waits)
+        for pane in [RootView.Pane.history, .recordings, .dictionary, .snippets, .settings, .welcome, .settings] {
+            window.show(pane)
+            root.layoutSubtreeIfNeeded()
+        }
+        for name in [History.changed, Recordings.changed, Models.changed, .trustChanged] { NotificationCenter.default.post(name: name, object: nil) }
+        root.settings.refresh()
+        let menu = NSMenu()
+        menus.menuNeedsUpdate(menu)
+        check(waits == (mic.waits, login.waits), "permissions: no page, menu or refresh waits for macOS to say how they stand")
+
+        // Before macOS has said anything.
+        await wait(0.1)
+        window.show(.history)
+        mic.forget()
+        login.forget()
+        root.sidebar.refresh()
+        check(!Setup.missing && root.sidebar.setup.isHidden && !titles(AppMenu.build()).contains("Finish Setup…"), "permissions: until macOS has answered nothing is said to be missing")
+        root.settings.micAccess.refresh()
+        check(root.settings.micAccess.words.isEmpty && !root.settings.micAccess.allowed, "permissions: and Settings says nothing about the microphone")
+        MicPermission.pretend(.denied, noticed: false)
+        Setup.look()
+        let late = await until { !root.sidebar.setup.isHidden }
+        check(late && Setup.missing, "permissions: once it has answered, what is missing is shown")
+
+        // Changed in System Settings: found out when the window is shown, a page seen, or the menu opened.
+        MicPermission.pretend(.granted, noticed: false)
+        check(!root.sidebar.setup.isHidden, "permissions: a switch flipped elsewhere is not known at once")
+        window.show(.history)
+        let shown = await until { root.sidebar.setup.isHidden }
+        check(shown, "permissions: showing the window finds it out")
+        window.show(.welcome)
+        root.welcome.go(to: .access, moving: false)
+        let row = root.welcome.microphone.control
+        MicPermission.pretend(.denied, noticed: true)
+        root.welcome.refresh()
+        await wait(0.05)
+        MicPermission.pretend(.granted, noticed: false)
+        row.lookAgain()
+        let seen = await until { row.words == "Allowed" }
+        check(seen && root.welcome.microphone.accessibilityLabel()?.hasSuffix("Allowed") == true, "permissions: the page that asks for it shows a yes when it next looks")
+        let looks = mic.looks
+        root.settings.micAccess.lookAgain()
+        check(mic.looks == looks, "permissions: a page that is not in front does not look")
+        row.lookAgain()
+        check(mic.looks == looks + 1, "permissions: the one in front looks again each time")
+        window.show(.history)
+        await wait(0.05)
+        MicPermission.pretend(.denied, noticed: false)
+        login.pretend(.on, noticed: false)
+        menus.menuNeedsUpdate(menu)
+        menus.menuWillOpen(menu)
+        check(!titles(menu).contains("Finish Setup…") && !opensAtLogin(menu), "permissions: the menu opens at once, with what was last known")
+        let righted = await until { titles(menu).contains("Finish Setup…") && opensAtLogin(menu) }
+        check(righted, "permissions: and is put right while it is open")
+        menus.menuDidClose(menu)
+        window.show(.settings)
+        let wasOn = root.settings.login.isOn
+        login.pretend(.off, noticed: false)
+        window.show()
+        let off = await until { !root.settings.login.isOn }
+        check(wasOn && off, "permissions: Settings finds out about the login item when the window is shown")
+
+        // Allowed a moment ago, and the app has yet to notice: nobody is turned away.
+        window.show(.history)
+        await wait(0.05)
+        for kept in [MicPermission.State.denied, .unknown] {
+            MicPermission.pretend(kept)
+            MicPermission.pretend(.granted, noticed: false)
+            let begun = dictation.begun
+            dictation.toggle()
+            check(dictation.isListening && dictation.begun == begun + 1 && MicPermission.state == .granted, "permissions: whoever has just allowed the microphone is listened to at once, not turned away (\(kept.rawValue) before)")
+            dictation.escape()
+        }
+        MicPermission.pretend(.denied)
+        MicPermission.pretend(.granted, noticed: false)
+        MicTest.shared.begin()
+        check(MicTest.shared.isRunning, "permissions: nor by the microphone test")
+        MicTest.shared.stop()
+
+        // Taken away, and the app still thinks it has it: it says so, as it would have at the start.
+        let typed = pasteCount, kept = History.shared.entries.count
+        MicPermission.pretend(.granted)
+        MicPermission.pretend(.denied, noticed: false)
+        let waited = mic.waits
+        dictation.toggle()
+        check(dictation.isListening && mic.waits == waited, "permissions: a yes from before is taken at its word, without waiting")
+        let refused = await until { !dictation.isListening }
+        check(refused && dictation.state == .idle && dictation.message?.title == "NO MICROPHONE" && root.pane == .welcome && !Hotkeys.pretendedEscape, "permissions: one that was taken away is noticed a moment later, and it says so and shows where to allow it")
+        MicPermission.pretend(.granted)
+        window.show(.history)
+        await wait(0.05)
+        MicPermission.pretend(.granted)
+        MicPermission.pretend(.denied, noticed: false)
+        Listener.madeUp = ""
+        dictation.toggle()
+        dictation.toggle()
+        let quick = await until { dictation.message?.title == "NO MICROPHONE" }
+        check(quick && dictation.state == .idle, "permissions: also when the key was let go before it was noticed: never a silent empty dictation")
+        Listener.madeUp = "hello comma this is a test period"
+        MicPermission.pretend(.granted)
+        MicPermission.pretend(.denied, noticed: false)
+        MicTest.shared.begin()
+        let failed = await until { MicTest.shared.state == .failed("Allow it in System Settings") }
+        check(failed, "permissions: and the microphone test says the same")
+        check(pasteCount == typed && History.shared.entries.count == kept, "permissions: nothing was typed or kept for it")
+        MicPermission.pretend(.granted)
+        await wait(0.4)
+        check(asked == (MicPermission.requests, Trust.requests, LoginItem.requests), "permissions: looking put no question to the user and changed no login item")
     }
 }

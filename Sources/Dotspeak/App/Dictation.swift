@@ -233,7 +233,11 @@ final class Dictation {
     private func begin() {
         pending = nil
         guard state == .idle else { return }
-        switch MicPermission.state {
+        let mine = run + 1, wrote = written
+        switch MicPermission.toListen(gone: { [weak self] in
+            // Taken away since macOS last said yes. A dictation that ended in words was heard all the same.
+            if let self, self.run == mine, self.written == wrote { self.refused() }
+        }) {
         case .granted:
             break
         case .unknown:
@@ -241,21 +245,15 @@ final class Dictation {
             logic.reset()
             stopTicking()
             MicPermission.request { [weak self] granted in
-                MainActor.assumeIsolated {
-                    NotificationCenter.default.post(name: .trustChanged, object: nil)
-                    if granted { self?.say("READY", "Hold the key and speak", good: true) } else { self?.say("NO MICROPHONE", "macOS has not allowed it", good: false) }
-                }
+                if granted { self?.say("READY", "Hold the key and speak", good: true) } else { self?.say("NO MICROPHONE", "macOS has not allowed it", good: false) }
             }
             return
         case .denied:
-            logic.reset()
-            stopTicking()
-            say("NO MICROPHONE", "Allow it in System Settings", good: false)
-            MainWindow.shared.show(.welcome)
+            refused()
             return
         }
         MicTest.shared.stop()
-        run += 1
+        run = mine
         begun += 1
         heard = ""
         note = ""
@@ -437,6 +435,20 @@ final class Dictation {
         guard state != .idle else { return }
         // A Mac with no microphone of its own, and none connected.
         let none = words == Microphone.noneFound
+        drop()
+        say(none ? "NO MICROPHONE" : "STOPPED", none ? "Connect one to dictate" : words, good: false)
+    }
+
+    /// macOS does not let the microphone be listened to: that is said, and the page shown where it can be allowed.
+    private func refused() {
+        if state != .idle { listener.cancel() }
+        drop()
+        say("NO MICROPHONE", "Allow it in System Settings", good: false)
+        MainWindow.shared.show(.welcome)
+    }
+
+    /// Lets go of the dictation as it stands.
+    private func drop() {
         run += 1
         logic.reset()
         stopTicking()
@@ -445,7 +457,6 @@ final class Dictation {
         heard = ""
         note = ""
         editing = nil
-        say(none ? "NO MICROPHONE" : "STOPPED", none ? "Connect one to dictate" : words, good: false)
     }
 
     /// The app the last dictation was typed in, for putting it right there.

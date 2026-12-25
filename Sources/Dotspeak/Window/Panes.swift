@@ -1609,7 +1609,7 @@ final class SettingsPane: Page {
         bottom.onChange = { Preferences.shared.panelAtBottom = $0 }
         words.onChange = { Preferences.shared.showsWords = $0 }
         login.onChange = { [weak self] on in
-            if LoginItem.state == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(on) }
+            if LoginItem.answer.now() == .needsApproval { LoginItem.openSystemSettings() } else { LoginItem.set(on) }
             self?.refresh()
         }
         updates.onChange = { Preferences.shared.checksForUpdates = $0 }

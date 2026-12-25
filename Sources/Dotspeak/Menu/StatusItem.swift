@@ -82,6 +82,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private(set) var item: NSStatusItem?
     private let menu = NSMenu()
+    /// The menu while it is open.
+    private weak var open: NSMenu?
 
     /// Debug: a scratch home keeps a run out of the menu bar unless DOTSPEAK_MENU=on asks for the item.
     static let disabled = App.environment["DOTSPEAK_MENU"] == "off" || (App.scratchHome != nil && App.environment["DOTSPEAK_MENU"] != "on")
@@ -98,9 +100,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.item = item
     }
 
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(forName: .trustChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if let open = self?.open { AppMenu.fill(open) } }
+        }
+    }
+
+    /// The menu opens at once with what macOS last said. If that has changed since, it is put right while open.
     func menuNeedsUpdate(_ menu: NSMenu) {
         AppMenu.fill(menu)
+        Setup.look()
     }
+
+    func menuWillOpen(_ menu: NSMenu) { open = menu }
+    func menuDidClose(_ menu: NSMenu) { open = nil }
 
     /// How many dots high each bar of the menu bar picture is.
     static let bars = [2, 5, 3, 6, 4]

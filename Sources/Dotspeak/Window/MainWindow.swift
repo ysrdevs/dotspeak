@@ -319,7 +319,9 @@ final class RootView: FlippedView {
         }
     }
 
+    /// Puts the page in front in order, when the window is shown or a page is turned.
     func refresh() {
+        Setup.look()
         sidebar.selected = pane == .welcome ? nil : pane
         // The introduction has the window to itself.
         sidebar.isHidden = pane == .welcome

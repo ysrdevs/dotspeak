@@ -67,10 +67,14 @@ final class Nano: Scribe {
     }
 
     func write(_ samples: [Float], language: String?, tidy: Bool) throws -> String {
+        try write(samples, language: language, tidy: tidy, wanted: { true })
+    }
+
+    func write(_ samples: [Float], language: String?, tidy: Bool, wanted: () -> Bool) throws -> String {
         guard samples.count >= Self.shortest else { return "" }
         let opening = opening(language: language, tidy: tidy)
         let parts = Cuts.parts(samples, longest: Self.window)
-        let texts = try parts.map { try hear(samples[$0.range], opening: opening).text }
+        let texts = try parts.map { try hear(samples[$0.range], opening: opening, wanted: wanted).text }
         // Chinese and Japanese are written with no spaces between the parts.
         return Self.unspaced(texts.joined()) ? texts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.joined() : Cuts.join(texts, parts)
     }
@@ -163,7 +167,7 @@ final class Nano: Scribe {
     }
 
     /// The text of one stretch of sound of up to thirty-five seconds, and with a clock, when each word was said.
-    private func hear(_ sound: ArraySlice<Float>, opening: [Int], clock: WordClock? = nil, language: String? = nil) throws -> Heard {
+    private func hear(_ sound: ArraySlice<Float>, opening: [Int], clock: WordClock? = nil, language: String? = nil, wanted: () -> Bool = { true }) throws -> Heard {
         guard sound.count >= Self.shortest else { return Heard(text: "") }
         let audio = try Tensors.floats([1, Self.window])
         Tensors.zero(audio)
@@ -210,6 +214,7 @@ final class Nano: Scribe {
         var tokens = opening
         var at = 0
         while tokens.count < Self.most {
+            guard wanted() else { throw ScribeProblem.unwanted }
             token[0] = NSNumber(value: tokens[at])
             position[0] = NSNumber(value: at)
             let out = try writer.prediction(from: MLDictionaryFeatureProvider(dictionary: [

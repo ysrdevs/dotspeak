@@ -732,7 +732,7 @@ enum CoreSelfTest {
             waiting.forEach { $0(nil) }
         }
         func running(window: Int = 560_000, ready: Bool = true) -> Running {
-            Running(window: window, write: { [self] in write($0, $1) }, hop: { $0() }, join: { Cuts.join($0, $1) }, ready: { ready }, clock: { [self] in now })
+            Running(window: window, write: { [self] sound, _, done in write(sound, done) }, hop: { $0() }, join: { Cuts.join($0, $1) }, ready: { ready }, clock: { [self] in now })
         }
         /// Sound in pieces of a twentieth of a second, as a microphone gives it.
         func say(_ running: Running, seconds: Double, loud: Bool) {
@@ -743,7 +743,212 @@ enum CoreSelfTest {
         }
     }
 
+    /// Stands in for a model that takes long: a queue of its own, a step at a time, and before each step it asks
+    /// whether the text is still wanted. It can be held at a step, so that nothing here depends on the clock.
+    private final class Slow: @unchecked Sendable {
+        static let whole = 40
+        private let model = DispatchQueue(label: "check.model")
+        private let listener = DispatchQueue(label: "check.listener")
+        private let reached = DispatchSemaphore(value: 0)
+        private let go = DispatchSemaphore(value: 0)
+        /// How many steps each text took, in the order they were asked for.
+        private var steps: [Int] = []
+        private var now: TimeInterval = 0
+        /// Which text is held, and before which step.
+        var held = (text: 0, step: 3)
+        var fails: Set<Int> = []
+        var shown: [String] = []
+
+        static func text(_ count: Int) -> String { "Heard \(count)." }
+
+        func running(window: Int = 560_000, glimpses: Bool = true) -> Running {
+            let run = Running(window: window, write: { [self] sound, wanted, done in
+                let mine = steps.count
+                steps.append(0)
+                let count = sound.count
+                model.async { [self] in
+                    for step in 0...Self.whole {
+                        if held == (mine, step) {
+                            reached.signal()
+                            _ = go.wait(timeout: .now() + 5)
+                        }
+                        if step == Self.whole { break }
+                        guard wanted() else {
+                            done(nil)
+                            return
+                        }
+                        listener.async { [self] in steps[mine] += 1 }
+                    }
+                    done(fails.contains(mine) ? nil : Self.text(count))
+                }
+            }, hop: { [listener] in listener.async(execute: $0) }, join: { Cuts.join($0, $1) }, clock: { [self] in now })
+            run.glimpses = glimpses
+            run.onShown = { [self] in shown.append($0) }
+            return run
+        }
+
+        func say(_ run: Running, seconds: Double, loud: Bool = true) {
+            for _ in 0..<Int((seconds * 20).rounded()) {
+                listener.sync {
+                    now += 0.05
+                    run.add([Float](repeating: loud ? 0.2 : 0, count: 800), level: loud ? 0.6 : 0)
+                }
+            }
+        }
+
+        /// Waits until the text that is to be held is.
+        func holds() -> Bool { reached.wait(timeout: .now() + 5) == .success }
+        func letGo() { go.signal() }
+        func stop(_ run: Running) { listener.sync { run.stop() } }
+
+        /// Lets go of the key. `late`: the held text is done first, and its answer comes the instant after.
+        func finish(_ run: Running, late: Bool = false) -> Said {
+            let said = Said()
+            listener.sync {
+                if late {
+                    letGo()
+                    model.sync {}
+                }
+                run.finish { said.came($0) }
+            }
+            return said
+        }
+
+        /// The steps every text took, when the model has nothing left to do: nil if it never comes to that.
+        func done() -> [Int]? {
+            let free = DispatchSemaphore(value: 0)
+            for _ in 0..<2 {
+                model.async { [self] in listener.async { free.signal() } }
+                guard free.wait(timeout: .now() + 5) == .success else { return nil }
+            }
+            return listener.sync { steps }
+        }
+    }
+
+    /// What a dictation came to, and how often it said so.
+    private final class Said: @unchecked Sendable {
+        private let here = DispatchSemaphore(value: 0)
+        private let lock = NSLock()
+        private var texts: [String?] = []
+        func came(_ text: String?) {
+            lock.withLock { texts.append(text) }
+            here.signal()
+        }
+        /// The text, or "nothing came".
+        var text: String? { here.wait(timeout: .now() + 5) == .success ? lock.withLock { texts[0] } : "nothing came" }
+        var times: Int { lock.withLock { texts.count } }
+    }
+
+    /// The key let go while the model is busy with a glimpse nobody will read.
+    private static func calledOff() {
+        let all = Slow.whole
+        var slow = Slow()
+        var run = slow.running()
+        slow.say(run, seconds: 1)
+        var held = slow.holds()
+        var said = slow.finish(run)
+        let again = slow.finish(run)
+        slow.letGo()
+        check(held && said.text == Slow.text(16000) && slow.done() == [3, all] && slow.shown.isEmpty, "called off: the key let go, a glimpse that has not heard it all is broken off where it is, and the text is written whole")
+        check(said.times == 1 && again.times == 0, "called off: let go twice, there is one text")
+
+        // The model is held at the first text, a whole part, and a glimpse waits behind it.
+        for glimpses in [true, false] {
+            slow = Slow()
+            run = slow.running(window: 24000, glimpses: glimpses)
+            slow.held.text = glimpses ? 1 : 0
+            slow.say(run, seconds: 1)
+            if glimpses {
+                _ = slow.done()
+                slow.say(run, seconds: 1)
+            } else {
+                slow.say(run, seconds: 1)
+            }
+            held = slow.holds()
+            said = slow.finish(run)
+            slow.letGo()
+            let text = said.text
+            let steps = slow.done() ?? []
+            let whole = run.sound.count
+            let parts = Cuts.parts(run.sound, longest: 24000)
+            let right = Cuts.join(parts.map { Slow.text($0.range.count) }, parts)
+            check(held && whole == 32000 && parts.count == 2 && text == right && steps == (glimpses ? [all, all, 0, all] : [all, all]),
+                  glimpses ? "called off: a part of the text being written is written to its end, and the glimpse waiting behind it is not begun" : "called off: a part of the text is never called off, shown or not")
+        }
+
+        // A glimpse that holds all that was said is the text, and is waited for.
+        slow = Slow()
+        slow.held.text = 1
+        run = slow.running()
+        slow.say(run, seconds: 0.5)
+        _ = slow.done()
+        slow.say(run, seconds: 0.5, loud: false)
+        held = slow.holds()
+        said = slow.finish(run)
+        slow.letGo()
+        check(held && said.text == Slow.text(11200) && slow.done() == [all, all], "called off: a glimpse that is to be the text is not")
+        slow = Slow()
+        slow.held.text = 1
+        slow.fails = [1]
+        run = slow.running()
+        slow.say(run, seconds: 0.5)
+        _ = slow.done()
+        slow.say(run, seconds: 0.5, loud: false)
+        held = slow.holds()
+        said = slow.finish(run)
+        slow.letGo()
+        check(held && said.text == Slow.text(16000) && slow.done() == [all, all, all], "called off: and when the model fails at it, the text is written after all")
+
+        // Escape, and the next dictation begun straight after.
+        slow = Slow()
+        run = slow.running()
+        slow.say(run, seconds: 1)
+        held = slow.holds()
+        slow.stop(run)
+        let next = slow.running()
+        slow.say(next, seconds: 0.4)
+        said = slow.finish(next)
+        slow.letGo()
+        check(held && said.text == Slow.text(6400) && slow.done() == [3, all] && slow.shown.isEmpty, "called off: Escape breaks the glimpse off too, and the next dictation is written whole")
+        slow = Slow()
+        run = slow.running()
+        slow.say(run, seconds: 1)
+        held = slow.holds()
+        said = slow.finish(run)
+        let second = slow.running()
+        slow.say(second, seconds: 0.6)
+        let after = slow.finish(second)
+        slow.letGo()
+        check(held && said.text == Slow.text(16000) && after.text == Slow.text(9600) && slow.done() == [3, all, 0, all], "called off: one dictation begun while the last is still being written, each has its own text")
+
+        // The glimpse is done the very instant it is called off, before or after.
+        for late in [true, false] {
+            slow = Slow()
+            slow.held.step = all
+            run = slow.running()
+            slow.say(run, seconds: 1)
+            held = slow.holds()
+            said = slow.finish(run, late: late)
+            if !late { slow.letGo() }
+            check(held && said.text == Slow.text(16000) && slow.done() == [all, all] && said.times == 1 && slow.shown.isEmpty,
+                  "called off: a glimpse done " + (late ? "the instant before" : "the instant after") + " changes neither the text nor what is shown")
+        }
+
+        for (fails, text) in [(0, Slow.text(16000)), (1, nil)] as [(Int, String?)] {
+            slow = Slow()
+            slow.held.step = all
+            slow.fails = [fails]
+            run = slow.running()
+            slow.say(run, seconds: 1)
+            held = slow.holds()
+            said = slow.finish(run)
+            slow.letGo()
+            check(held && said.text == text && slow.done() == [all, all], "called off: " + (text == nil ? "a text the model cannot write is still no text" : "a glimpse the model fails at takes nothing from the text"))
+        }
+    }
+
     private static func running() async {
+        calledOff()
         var stand = Stand()
         var run = stand.running()
         var shown: [String] = []
@@ -870,7 +1075,7 @@ enum CoreSelfTest {
         nonisolated(unsafe) var heard: [String] = []
         nonisolated(unsafe) var pieces = 0
         listener.onHeard = { heard.append($0) }
-        Listener.writer = { sound, _, _, _, done in
+        Listener.writer = { sound, _, _, _, _, done in
             pieces += 1
             done("Heard \(sound.count / 1600) tenths.")
         }
@@ -896,6 +1101,25 @@ enum CoreSelfTest {
         await wait(0.2)
         check(glimpsed >= 2 && heard.count >= 2 && heard.first?.hasSuffix(".") == false && text == heard.last && text?.hasSuffix(".") == true && pieces == glimpsed,
               "writing along: the listener shows the model's own words as they come, and they are the text when the key is let go")
+
+        // The key let go in the middle of a word, with a glimpse on its way.
+        nonisolated(unsafe) var orders: [(wanted: @Sendable () -> Bool, done: @Sendable (String?) -> Void)] = []
+        Listener.writer = { _, _, _, _, wanted, done in orders.append((wanted, done)) }
+        heard = []
+        text = nil
+        listener.begin(rate: 48000, language: "en-US", terms: [], engine: .nano)
+        for _ in 0..<12 { listener.give(tone, rate: 48000) }
+        await wait(0.2)
+        let still = orders.count == 1 && orders[0].wanted()
+        listener.end { text = $0 }
+        await wait(0.2)
+        check(still && orders.count == 2 && !orders[0].wanted() && orders[1].wanted() && text == nil, "called off: the listener tells the model that the glimpse is no longer wanted, and the text is")
+        if orders.count == 2 {
+            orders[0].done(nil)
+            orders[1].done("All of it.")
+        }
+        await wait(0.2)
+        check(text == "All of it." && heard.isEmpty, "called off: and has the text, with nothing shown after the key was let go")
     }
 
     // MARK: About

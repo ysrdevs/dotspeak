@@ -6,6 +6,9 @@ protocol Scribe: AnyObject {
     /// `samples` is one channel at 16 kHz. `language` is "en-US" or nil for whatever is spoken; `tidy` asks for
     /// the "um"s to be left out where the model can do that itself.
     func write(_ samples: [Float], language: String?, tidy: Bool) throws -> String
+    /// The same for a text that may no longer be wanted before it is written. A model that takes long asks as
+    /// it goes, and breaks off with an error when the answer is no.
+    func write(_ samples: [Float], language: String?, tidy: Bool, wanted: () -> Bool) throws -> String
     /// How much sound the model takes at once, in samples.
     var longest: Int { get }
     /// Whether the model can say when each word was spoken.
@@ -25,11 +28,16 @@ extension Scribe {
     var atOnce: Int { 1 }
     var holdsWordTimes: Bool { false }
     func forgetWordTimes() {}
+    /// A quick model is done sooner than it is worth asking.
+    func write(_ samples: [Float], language: String?, tidy: Bool, wanted: () -> Bool) throws -> String {
+        try write(samples, language: language, tidy: tidy)
+    }
 }
 
 enum ScribeProblem: Error {
     case missing(String)
     case shape(String)
+    case unwanted
 }
 
 /// A few things every model needs from Core ML.

@@ -170,6 +170,25 @@ final class CleanupModel {
         }
     }
 
+    /// Where in the text the answer goes on from: after the pieces written last, the more of them in a row
+    /// the better, and of places as good the one nearest to `expected`. One piece alone, a comma or "the",
+    /// says little and counts only close by. Only the guesses hang on this, never what is written.
+    static func place(after written: [Int32], in text: [Int32], near expected: Int) -> Int {
+        var best = min(expected, text.count)
+        var longest = 0
+        for end in text.indices where text[end] == written.last {
+            let away = abs(end + 1 - expected)
+            var row = 1
+            while row < min(8, written.count, end + 1), text[end - row] == written[written.count - 1 - row] { row += 1 }
+            guard row > 1 || away <= 12 else { continue }
+            if row > longest || (row == longest && away < abs(best - expected)) {
+                best = end + 1
+                longest = row
+            }
+        }
+        return best
+    }
+
     /// What the model writes after a prompt, piece by piece, until it says it has done or reaches the end of
     /// a line. `text` is what it was asked to tidy: most of what it writes is what it was given, so each
     /// call carries the next pieces of that as guesses, and those the model agrees with cost no call of
@@ -219,7 +238,7 @@ final class CleanupModel {
         while next != end, !endsLine(next) {
             guard written.count < limit, filled < Self.window, !stop() else { return nil }
             written.append(next)
-            if let found = text[min(place, text.count)...].prefix(12).firstIndex(of: next) { place = found + 1 } else { place = min(place + 1, text.count) }
+            place = Self.place(after: written, in: text, near: place + 1)
             let room = max(min(Self.rows - 1, text.count - place, Self.window - filled - 1, limit - written.count), 0)
             let guesses = Array(text[place..<(place + room)])
             var agreed = 0

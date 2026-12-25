@@ -308,6 +308,31 @@ enum CoreSelfTest {
             let dot = Dots.diameter(pitch: pitch, scale: scale), inset = Dots.inset(pitch: pitch, diameter: dot, scale: scale)
             check(dot * scale == (dot * scale).rounded() && dot < pitch && inset * scale == (inset * scale).rounded(), "dots: at \(Int(pitch)) points on a \(Int(scale))x screen a dot is whole pixels, starts on one and leaves dark before the next")
         }
+        // A display draws one row of its dots and shows it for every row, so that has to look like all of them drawn.
+        for (pitch, scale) in [(3.0, 1.0), (4, 1), (6, 1), (3, 2), (4, 2), (6, 2)] as [(CGFloat, CGFloat)] {
+            let grids = [1, 5].map { rows in dots(Dots.grid(columns: 26, rows: rows, pitch: pitch, scale: scale, color: Look.dim.cg())) }
+            check(grids[0].contains { $0 != 0 } && grids[1] == (0..<5).flatMap { _ in grids[0] }, "display: at \(Int(pitch)) points on a \(Int(scale))x screen the rows of a grid are alike, to the pixel")
+        }
+        let lit = dots(DotBars.picture([0, 1, 1.5, 3, 2.01, -1], rows: 7))
+        let marks: [UInt8: String] = [0: ".", 128: "+", 255: "#"]
+        let seen: [String] = stride(from: 3, to: lit.count, by: 4).map { marks[lit[$0]] ?? "?" }
+        let want = ["...#..", "..+##.", ".####.", "#####.", ".####.", "..+##.", "...#.."]
+        check(seen.joined() == want.joined(), "display: a column is lit from the middle outwards, and the dot at each end only in part")
+        var layers: [Int] = []
+        for width in [1200, 2400] as [CGFloat] {
+            let board = Board()
+            board.waves = true
+            board.set("HOLD FN", side: "9")
+            board.frame = CGRect(x: 0, y: 0, width: width, height: board.tall)
+            board.layoutSubtreeIfNeeded()
+            let all = Self.layers(board.layer!)
+            layers.append(all.count)
+            let scale = board.dotScale
+            let wide = all.compactMap(\.contents).map { $0 as! CGImage }.filter { CGFloat($0.width) > width * scale / 2 }
+            let tall = wide.map { CGFloat($0.height) }, grids = all.compactMap { $0 as? DotRows }
+            check(tall == [board.pitch * scale, board.pitch * scale] && grids.map(\.instanceCount) == [17, 17] && grids.allSatisfy { $0.instanceTransform.m42 == board.pitch }, "display: \(Int(width)) points wide it has drawn one row of dots for each of its two grids, shown seventeen times one under the other")
+        }
+        check(layers[0] == layers[1], "display: a wider one has no more layers")
         var said = HudView.words(state: .listening, heard: "", note: "", message: nil, elapsed: 0, key: "fn")
         check(said.word == "LISTENING" && said.line == "Speak, then let go to type it" && !said.said, "panel: it says how to go on while nothing is heard yet")
         said = HudView.words(state: .listening, heard: "hello\nthere", note: "", message: nil, elapsed: 65, key: "fn")
@@ -374,6 +399,18 @@ enum CoreSelfTest {
             let heard = Listener.levels(buffer)
             check(heard.levels.count == 5 && abs(heard.each - 0.02) < 0.0001 && heard.levels[0] == 0 && heard.levels[4] > 0.9, "meter: a buffer of sound is heard as a level for each fiftieth of a second")
         }
+    }
+
+    /// The pixels of a picture, four bytes each, from the top left.
+    private static func dots(_ picture: CGImage?) -> [UInt8] {
+        guard let picture, let context = CGContext(data: nil, width: picture.width, height: picture.height, bitsPerComponent: 8, bytesPerRow: picture.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
+        context.draw(picture, in: CGRect(x: 0, y: 0, width: picture.width, height: picture.height))
+        return Array(UnsafeRawBufferPointer(start: context.data, count: picture.width * picture.height * 4))
+    }
+
+    /// A layer with everything in it, the masks as well.
+    private static func layers(_ layer: CALayer) -> [CALayer] {
+        [layer] + (layer.sublayers ?? []).flatMap { layers($0) } + (layer.mask.map { layers($0) } ?? [])
     }
 
     // MARK: The clipboard

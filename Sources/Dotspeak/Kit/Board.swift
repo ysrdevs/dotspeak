@@ -110,17 +110,17 @@ final class Voice {
 /// Columns of dots, each lit from the middle row outwards as far as its level reaches. The dot at the end of a
 /// column can be partly lit, so a column grows smoothly and not a whole dot at a time.
 ///
-/// The dots are a mask over plain bars: when the voice changes only the bars are moved, and nothing is drawn again.
+/// The dots are a mask over plain colour, and which of them are lit is a second one with a pixel to a dot: when the
+/// voice changes only that small one is made again, however many columns there are, and no dot is drawn.
 final class DotBars: CALayer {
     let columns: Int
     let rows: Int
     let pitch: CGFloat
     /// Whether the columns are dimmer towards the left, where the voice is older.
     let fades: Bool
-    private let grid = CALayer.plain()
-    private var cores: [CALayer] = []
-    private var tops: [CALayer] = []
-    private var bottoms: [CALayer] = []
+    private let grid = DotRows()
+    private let fill = CALayer.plain()
+    private let lit = CALayer.plain()
     private var shown: [CGFloat] = []
     private var drawnScale: CGFloat = 0
     var colour = RGB.white { didSet { if colour != oldValue { paint() } } }
@@ -135,13 +135,11 @@ final class DotBars: CALayer {
         super.init()
         actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "hidden": NSNull(), "opacity": NSNull()]
         mask = grid
-        for _ in 0..<self.columns {
-            for list in [\DotBars.cores, \DotBars.tops, \DotBars.bottoms] {
-                let bar = CALayer.plain()
-                addSublayer(bar)
-                self[keyPath: list].append(bar)
-            }
-        }
+        lit.magnificationFilter = .nearest
+        lit.minificationFilter = .nearest
+        fill.mask = lit
+        addSublayer(fill)
+        withoutAnimation { for layer in [fill, lit] { layer.frame = CGRect(origin: .zero, size: size) } }
         shown = [CGFloat](repeating: -1, count: self.columns)
         paint()
         set([CGFloat](repeating: 0, count: self.columns))
@@ -173,24 +171,23 @@ final class DotBars: CALayer {
         let diameter = Dots.diameter(pitch: pitch, scale: scale)
         let offset = Dots.inset(pitch: pitch, diameter: diameter, scale: scale)
         withoutAnimation {
-            grid.contentsScale = scale
-            grid.contents = Dots.bitmap(size: size, scale: scale) { context in
+            // Without `holds` every row is the same.
+            let drawn = holds == nil ? 1 : rows
+            let picture = Dots.bitmap(size: CGSize(width: size.width, height: CGFloat(drawn) * pitch), scale: scale) { context in
                 for column in 0..<columns {
                     let alpha = fades ? 0.25 + 0.75 * Double(column) / Double(max(columns - 1, 1)) : 1
                     context.setFillColor(RGB.white.cg(alpha))
-                    for row in 0..<rows where holds?(column, row) ?? true {
+                    for row in 0..<drawn where holds?(column, row) ?? true {
                         Dots.dot(context, x: CGFloat(column) * pitch + offset, y: CGFloat(row) * pitch + offset, diameter: diameter, scale: scale)
                     }
                 }
             }
+            grid.show(picture, scale: scale, size: size, times: holds == nil ? rows : 1)
         }
     }
 
     private func paint() {
-        withoutAnimation {
-            let fill = colour.cg()
-            for bar in cores + tops + bottoms { bar.backgroundColor = fill }
-        }
+        withoutAnimation { fill.backgroundColor = colour.cg() }
     }
 
     func set(levels: [Float]) {
@@ -200,25 +197,32 @@ final class DotBars: CALayer {
     /// Lights each column as far from the middle row as its number says, in dots: nothing is the middle dot alone.
     func set(_ reaches: [CGFloat]) {
         let middle = rows / 2
-        withoutAnimation {
-            for column in 0..<min(columns, reaches.count) {
-                let reach = min(max(reaches[column], 0), CGFloat(middle))
-                guard abs(reach - shown[column]) > 0.004 else { continue }
-                shown[column] = reach
-                let whole = Int(reach)
-                let part = Float(reach - CGFloat(whole))
-                let x = CGFloat(column) * pitch
-                cores[column].frame = CGRect(x: x, y: CGFloat(middle - whole) * pitch, width: pitch, height: CGFloat(2 * whole + 1) * pitch)
-                let ends = whole < middle && part > 0.02
-                tops[column].isHidden = !ends
-                bottoms[column].isHidden = !ends
-                guard ends else { continue }
-                tops[column].frame = CGRect(x: x, y: CGFloat(middle - whole - 1) * pitch, width: pitch, height: pitch)
-                bottoms[column].frame = CGRect(x: x, y: CGFloat(middle + whole + 1) * pitch, width: pitch, height: pitch)
-                tops[column].opacity = part
-                bottoms[column].opacity = part
-            }
+        var changed = false
+        for column in 0..<min(columns, reaches.count) {
+            let reach = min(max(reaches[column], 0), CGFloat(middle))
+            guard abs(reach - shown[column]) > 0.004 else { continue }
+            shown[column] = reach
+            changed = true
         }
+        guard changed else { return }
+        let picture = Self.picture(shown, rows: rows)
+        withoutAnimation { lit.contents = picture }
+    }
+
+    /// How brightly each dot is lit, a pixel to a dot.
+    static func picture(_ reaches: [CGFloat], rows: Int) -> CGImage? {
+        let middle = rows / 2
+        guard let context = CGContext(data: nil, width: reaches.count, height: rows, bitsPerComponent: 8, bytesPerRow: reaches.count, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue),
+              let dots = context.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
+        memset(dots, 0, context.bytesPerRow * rows)
+        for (column, reach) in reaches.enumerated() where reach >= 0 {
+            let whole = Int(reach)
+            let part = reach - CGFloat(whole)
+            for row in (middle - whole)...(middle + whole) { dots[row * context.bytesPerRow + column] = 255 }
+            guard whole < middle, part > 0.02 else { continue }
+            for row in [middle - whole - 1, middle + whole + 1] { dots[row * context.bytesPerRow + column] = UInt8((part * 255).rounded()) }
+        }
+        return context.makeImage()
     }
 }
 
@@ -248,7 +252,7 @@ final class Board: NSView, VoiceFollower {
     private(set) var text = ""
     private(set) var sideText = ""
 
-    private let ground = CALayer.plain()
+    private let ground = DotRows()
     private let words = DotDisplayLayer()
     private let aside = DotDisplayLayer()
     private let rule = CALayer.plain()
@@ -381,11 +385,11 @@ final class Board: NSView, VoiceFollower {
         let start = middle ? max((columns - wide) / 2, 0) : inset
         withoutAnimation {
             let key = "\(columns)|\(scale)"
-            ground.frame = CGRect(x: left, y: Self.pad, width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch)
+            let size = CGSize(width: CGFloat(columns) * pitch, height: CGFloat(rows) * pitch)
+            ground.frame = CGRect(origin: CGPoint(x: left, y: Self.pad), size: size)
             if key != drawn {
                 drawn = key
-                ground.contentsScale = scale
-                ground.contents = Dots.grid(columns: columns, rows: rows, pitch: pitch, scale: scale, color: Look.dim.cg())
+                ground.show(Dots.grid(columns: columns, rows: 1, pitch: pitch, scale: scale, color: Look.dim.cg()), scale: scale, size: size, times: rows)
             }
             for (display, text, at) in [(words, text, start), (aside, sideText, columns - inset - sideWide)] {
                 display.contentsScale = scale

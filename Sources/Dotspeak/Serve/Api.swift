@@ -19,6 +19,9 @@ struct Ask {
     var verbatim = false
     /// With the time of each word.
     var words = false
+    /// Handed over in the window. There is never more than one at a time, and it does not wait: only what
+    /// other programs send takes turns.
+    var byHand = false
 }
 
 extension Engine {
@@ -109,7 +112,11 @@ enum Desk {
         }
         let samples: [Float]
         do {
-            samples = try await Sound.samples(of: ask.file, stopped: gone)
+            if ask.byHand {
+                samples = try await Sound.samples(of: ask.file, stopped: gone)
+            } else {
+                samples = try await Sound.turns.take(stopped: gone) { try await Sound.samples(of: ask.file, stopped: gone) }
+            }
         } catch TranscriptProblem.stopped {
             return .failure(left)
         } catch Sound.Problem.tooLong {
@@ -122,7 +129,7 @@ enum Desk {
         }
         await MainActor.run { Rest.hold() }
         do {
-            let transcript = try await Transcriber.write(samples, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, stopped: gone, progress: progress)
+            let transcript = try await Transcriber.write(samples, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, inTurn: !ask.byHand, stopped: gone, progress: progress)
             await MainActor.run {
                 Rest.release()
                 LocalServer.shared.restLater()

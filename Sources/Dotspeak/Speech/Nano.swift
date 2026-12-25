@@ -78,13 +78,12 @@ final class Nano: Scribe {
     var longest: Int { Self.window }
 
     /// The writing is most of the work, and is done on the processor a piece of a word at a time: a Mac has
-    /// cores for several stretches at once. Debug: DOTSPEAK_AT_ONCE=<n>.
-    var atOnce: Int {
-        if let asked = App.environment["DOTSPEAK_AT_ONCE"].flatMap({ Int($0) }) { return max(asked, 1) }
-        return Self.streams
-    }
+    /// cores for several stretches at once.
+    var atOnce: Int { Self.streams }
 
+    /// Debug: DOTSPEAK_AT_ONCE=<n>.
     static let streams: Int = {
+        if let asked = App.environment["DOTSPEAK_AT_ONCE"].flatMap({ Int($0) }) { return max(asked, 1) }
         var cores: Int32 = 0
         var size = MemoryLayout<Int32>.size
         // The fast cores: the slow ones would hold a stretch back.

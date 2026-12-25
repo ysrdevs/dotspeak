@@ -230,7 +230,7 @@ final class Recordings {
         flag = raised
         work = Work(name: name)
         told()
-        let ask = Ask(file: url, model: engine.apiName, language: Self.language(for: engine), verbatim: false, words: engine.timesWords)
+        let ask = Ask(file: url, model: engine.apiName, language: Self.language(for: engine), verbatim: false, words: engine.timesWords, byHand: true)
         Task {
             let result = await Desk.write(ask, gone: { raised.isUp }, progress: { share in
                 DispatchQueue.main.async { MainActor.assumeIsolated { Recordings.shared.moved(raised, to: share) } }

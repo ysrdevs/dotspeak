@@ -65,8 +65,9 @@ enum Transcriber {
     /// A stretch quieter than this has nobody speaking in it, and a model handed one makes words up.
     static let silence: Float = 1e-4
 
-    /// `progress` is told how much of the recording has been written, from 0 to 1, as it goes.
-    static func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, timed: Bool,
+    /// `progress` is told how much of the recording has been written, from 0 to 1, as it goes. `inTurn` is for
+    /// recordings that can come by the dozen: their stretches take turns at the model with one another's.
+    static func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, timed: Bool, inTurn: Bool = false,
                       stopped: @escaping @Sendable () -> Bool = { false },
                       progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
         let duration = Double(samples.count) / Double(rate)
@@ -109,7 +110,10 @@ enum Transcriber {
                     let index = wanted[next]
                     next += 1
                     let sound = samples[parts[index].range]
-                    group.addTask { (index, await ears.hear(sound, language: language, tidy: tidy, timed: timed)) }
+                    group.addTask {
+                        guard inTurn else { return (index, await ears.hear(sound, language: language, tidy: tidy, timed: timed)) }
+                        return (index, try? await Ears.turns.take(stopped: stopped) { await ears.hear(sound, language: language, tidy: tidy, timed: timed) })
+                    }
                 }
                 for _ in 0..<facts.atOnce { begin() }
                 for await (index, one) in group {
@@ -131,6 +135,11 @@ enum Transcriber {
 
     /// A model that hears several stretches at once, each on a thread that may wait while it works.
     private final class Ears: @unchecked Sendable {
+        /// Twice as many as one recording has at once: with fewer, many recordings take longer. But each holds
+        /// up a thread, of which macOS gives five to a core: with all of them held up the model gets none for
+        /// its own work, and none ends.
+        static let turns = Turns(Nano.streams * 2)
+
         private let scribe: Scribe
         private let threads = DispatchQueue(label: "com.ysr.dotspeak.ears", qos: .userInitiated, attributes: .concurrent)
 
@@ -360,6 +369,61 @@ enum Subtitles {
     }
 }
 
+/// Lets a few do something at a time. The others wait in the order they came, and hold no thread meanwhile.
+final class Turns: @unchecked Sendable {
+    private struct Waiter {
+        var stopped: () -> Bool
+        var answer: CheckedContinuation<Bool, Never>
+    }
+
+    private let queue = DispatchQueue(label: "com.ysr.dotspeak.turns")
+    private var free: Int
+    private var waiting: [Waiter] = []
+    private var looking = false
+
+    init(_ most: Int) { free = most }
+
+    /// Does the work when its turn comes. The turn is given back however the work ends. Whoever is stopped
+    /// while waiting leaves the line without having had one.
+    func take<T>(stopped: @escaping () -> Bool, _ work: () async throws -> T) async throws -> T {
+        guard await wait(stopped) else { throw TranscriptProblem.stopped }
+        defer { queue.async { self.next() } }
+        return try await work()
+    }
+
+    private func wait(_ stopped: @escaping () -> Bool) async -> Bool {
+        await withCheckedContinuation { answer in
+            queue.async { [self] in
+                if free > 0 {
+                    free -= 1
+                    answer.resume(returning: true)
+                    return
+                }
+                waiting.append(Waiter(stopped: stopped, answer: answer))
+                if !looking { look() }
+            }
+        }
+    }
+
+    private func next() {
+        if waiting.isEmpty { free += 1 } else { waiting.removeFirst().answer.resume(returning: true) }
+    }
+
+    /// Nobody says when they stop, they have to be asked: while anyone waits, all are, now and then.
+    private func look() {
+        looking = true
+        queue.asyncAfter(deadline: .now() + 0.05) { [self] in
+            var staying: [Waiter] = []
+            for one in waiting {
+                if one.stopped() { one.answer.resume(returning: false) } else { staying.append(one) }
+            }
+            waiting = staying
+            looking = false
+            if !waiting.isEmpty { look() }
+        }
+    }
+}
+
 /// A sound file, or the sound of a film, as one channel of plain numbers at 16 kHz: what the models take.
 enum Sound {
     enum Problem: Error, Equatable {
@@ -374,10 +438,27 @@ enum Sound {
     /// Four hours: about a gigabyte of memory while it is written down.
     static let longest = 4.0 * 3600
 
-    static func samples(of url: URL, stopped: () -> Bool = { false }) async throws -> [Float] {
+    /// Files that other programs send are read a few at a time.
+    static let turns = Turns(4)
+
+    private static let threads = DispatchQueue(label: "com.ysr.dotspeak.reading", qos: .userInitiated, attributes: .concurrent, autoreleaseFrequency: .workItem)
+
+    /// Does what holds a thread up on one that is not Swift's. Swift has one thread to a core, and with all of
+    /// them held up macOS starts none for its own slow work either, which reading a file is waiting for.
+    static func aside<T>(_ work: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { answer in
+            threads.async { answer.resume(with: Result { try work() }) }
+        }
+    }
+
+    static func samples(of url: URL, stopped: @escaping () -> Bool = { false }) async throws -> [Float] {
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else { throw Problem.unreadable }
         if let length = try? await asset.load(.duration).seconds, length.isFinite, length > longest { throw Problem.tooLong }
+        return try await aside { try read(asset, track, stopped: stopped) }
+    }
+
+    private static func read(_ asset: AVAsset, _ track: AVAssetTrack, stopped: () -> Bool) throws -> [Float] {
         guard let reader = try? AVAssetReader(asset: asset) else { throw Problem.unreadable }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,

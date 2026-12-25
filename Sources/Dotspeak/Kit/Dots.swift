@@ -122,6 +122,31 @@ enum Dots {
 
 }
 
+/// A grid whose rows are all alike: one row is drawn, and the layer shows it as many times as there are rows. A
+/// window drawn wider needs a new row for every column, and that is a small picture however tall the grid is.
+final class DotRows: CAReplicatorLayer {
+    private let row = CALayer.plain()
+
+    override init() {
+        super.init()
+        actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "instanceCount": NSNull(), "instanceTransform": NSNull()]
+        addSublayer(row)
+    }
+
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Shows `picture`, drawn at `scale`, `times` over from the top down, to fill `size`.
+    func show(_ picture: CGImage?, scale: CGFloat, size: CGSize, times: Int) {
+        let tall = size.height / CGFloat(max(times, 1))
+        row.contentsScale = scale
+        row.contents = picture
+        row.frame = CGRect(x: 0, y: 0, width: size.width, height: tall)
+        instanceCount = times
+        instanceTransform = CATransform3DMakeTranslation(0, tall, 0)
+    }
+}
+
 /// A small dot display on a layer: a row of dots with words lit in it.
 final class DotDisplayLayer: CALayer {
     private(set) var text = ""

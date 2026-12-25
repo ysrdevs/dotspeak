@@ -237,7 +237,7 @@ enum Api {
                     sent = part
                 } else if part.name.hasPrefix("timestamp_granularities") {
                     grains.append(part.text.lowercased())
-                } else {
+                } else if Self.read.contains(part.name) {
                     fields[part.name] = part.text
                 }
             }
@@ -291,6 +291,10 @@ enum Api {
             }
         }
     }
+
+    /// The fields of a form that are read. One with any other name is passed over, since it may be the recording,
+    /// sent by mistake as something other than “file”, and that much sound made into text would fill memory.
+    static let read: Set = ["model", "language", "response_format", "verbatim", "words"]
 
     /// What to call an upload that came without a name, by what it said it was.
     static let endings = [

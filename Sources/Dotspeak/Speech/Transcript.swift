@@ -374,7 +374,7 @@ enum Sound {
     /// Four hours: about a gigabyte of memory while it is written down.
     static let longest = 4.0 * 3600
 
-    static func samples(of url: URL) async throws -> [Float] {
+    static func samples(of url: URL, stopped: () -> Bool = { false }) async throws -> [Float] {
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first else { throw Problem.unreadable }
         if let length = try? await asset.load(.duration).seconds, length.isFinite, length > longest { throw Problem.tooLong }
@@ -394,7 +394,7 @@ enum Sound {
         guard reader.startReading() else { throw Problem.unreadable }
         var samples: [Float] = []
         let most = Int(longest) * Transcriber.rate
-        while let buffer = output.copyNextSampleBuffer() {
+        while !stopped(), let buffer = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
             guard length >= MemoryLayout<Float>.size else { continue }
@@ -409,6 +409,10 @@ enum Sound {
                 reader.cancelReading()
                 throw Problem.tooLong
             }
+        }
+        if stopped() {
+            reader.cancelReading()
+            throw TranscriptProblem.stopped
         }
         guard reader.status == .completed else { throw Problem.unreadable }
         guard !samples.isEmpty else { throw Problem.silent }

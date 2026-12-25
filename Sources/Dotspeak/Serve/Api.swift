@@ -90,6 +90,8 @@ enum Desk {
         return facts
     }
 
+    private static let left = Refusal(status: 499, code: "stopped", message: "Whoever asked went away.")
+
     static func write(_ ask: Ask, gone: @escaping @Sendable () -> Bool, progress: (@Sendable (Double) -> Void)? = nil) async -> Result<Transcript, Refusal> {
         let picked = await MainActor.run { engine(for: ask.model) }
         guard case .success(let engine) = picked else {
@@ -107,7 +109,9 @@ enum Desk {
         }
         let samples: [Float]
         do {
-            samples = try await Sound.samples(of: ask.file)
+            samples = try await Sound.samples(of: ask.file, stopped: gone)
+        } catch TranscriptProblem.stopped {
+            return .failure(left)
         } catch Sound.Problem.tooLong {
             return .failure(Refusal(status: 413, code: "too_long", message: "The recording is longer than four hours. Send it in parts."))
         } catch Sound.Problem.silent {
@@ -129,7 +133,7 @@ enum Desk {
                 Rest.release()
                 LocalServer.shared.restLater()
             }
-            return .failure(Refusal(status: 499, code: "stopped", message: "Whoever asked went away."))
+            return .failure(left)
         } catch {
             await MainActor.run { Rest.release() }
             return .failure(Refusal(status: 503, code: "model_failed", message: "\(engine.title) could not be loaded."))

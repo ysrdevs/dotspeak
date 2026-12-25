@@ -195,6 +195,8 @@ final class Models: NSObject {
     private(set) var problems: [Engine: String] = [:]
     private var tasks: [Engine: Task<Void, Never>] = [:]
     private var here: [Engine: Bool] = [:]
+    /// The folders taken away while something was still being fetched into them.
+    private var cleared: Set<URL> = []
 
     /// Every file is there and as long as it should be. What is in them was checked when they arrived.
     /// Looks again for the models that were not here: their files may have been put in the folder by hand.
@@ -256,6 +258,7 @@ final class Models: NSObject {
                 }
             }
             guard let self else { return }
+            self.sweep(folder)
             self.tasks[engine] = nil
             self.progress[engine] = nil
             self.here[engine] = nil
@@ -265,53 +268,172 @@ final class Models: NSObject {
         }
     }
 
+    /// Debug: how many times quicker than real a check does its waiting for a line to come back.
+    nonisolated(unsafe) static var hurry = 1.0
+
     /// Fetches files into a folder, each from the first place that sends it whole, saying how many bytes have
-    /// come. A file that is already there and right is not fetched twice, so a download can be picked up
-    /// again. Answers nil when all are there, a few words when not, and no words when it was stopped.
-    nonisolated private static func bring(_ files: [ModelFile], from sources: [ModelSource], to folder: URL,
-                                          moved: @escaping @Sendable (Int64) -> Void) async -> String? {
+    /// come. A file that is already there and right is not fetched twice, and one that came in part goes on
+    /// from there, so a download can be picked up again. Answers nil when all are there, a few words when not,
+    /// and no words when it was stopped.
+    nonisolated static func bring(_ files: [ModelFile], from sources: [ModelSource], to folder: URL,
+                                  moved: @escaping @Sendable (Int64) -> Void) async -> String? {
         do {
             var before: Int64 = 0
+            var patience = Patience()
             for file in files {
                 try Task.checkCancellation()
                 let to = folder.appendingPathComponent(file.path)
                 try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let part = to.appendingPathExtension("part")
                 let already = await Task.detached { Self.matches(to, file) }.value
-                if !already {
+                if already {
+                    try? FileManager.default.removeItem(at: part)
+                } else {
                     let start = before
-                    // Each place in turn: the next is asked when one does not answer, or what it sends is
-                    // not the file it should be.
-                    var arrived: URL?
-                    var failure: Error = FetchProblem.wrong
-                    for source in sources where arrived == nil {
-                        try Task.checkCancellation()
-                        do {
-                            let fetched = try await Fetch.file(source.address(of: file.path)) { got in moved(start + got) }
-                            if await Task.detached(operation: { Self.matches(fetched, file) }).value {
-                                arrived = fetched
-                            } else {
-                                try? FileManager.default.removeItem(at: fetched)
-                                failure = FetchProblem.wrong
-                            }
-                        } catch {
-                            if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-                            failure = error
-                        }
-                    }
-                    guard let arrived else { throw failure }
+                    try await complete(part, of: file, from: sources, patience: &patience) { got in moved(start + got) }
                     try? FileManager.default.removeItem(at: to)
-                    try FileManager.default.moveItem(at: arrived, to: to)
+                    try FileManager.default.moveItem(at: part, to: to)
                 }
                 before += file.size
                 moved(before)
             }
             return nil
-        } catch is CancellationError {
+        } catch where error is CancellationError || Task.isCancelled {
+            // Whatever went wrong after it was stopped is no news: its folder may have gone meanwhile.
             return ""
-        } catch FetchProblem.wrong {
+        } catch FetchProblem.wrong, FetchProblem.page {
             return "A file did not arrive whole"
+        } catch CocoaError.fileWriteOutOfSpace {
+            return "This Mac's disk is full"
         } catch {
             return (error as? URLError)?.code == .cancelled ? "" : "The download stopped"
+        }
+    }
+
+    /// How long a line that is gone is waited for. It is counted from the last time anything came, on a clock
+    /// that stands still while the Mac sleeps.
+    private struct Patience {
+        private var since: SuspendingClock.Instant?
+        private var came = false
+        private var rounds = 0
+
+        mutating func begin() { if since == nil { since = .now } }
+
+        mutating func moved() {
+            (since, came, rounds) = (.now, true, 0)
+        }
+
+        /// How many seconds to wait before asking again: half of one, then twice as long each time up to 15.
+        /// Nil when it is time to give up: after five minutes, or five seconds when nothing has come at all,
+        /// so that a Mac with no network says so soon.
+        mutating func next() -> Double? {
+            guard let since, (SuspendingClock.now - since) * Models.hurry < .seconds(came ? 300 : 5) else { return nil }
+            rounds += 1
+            return min(0.25 * pow(2, Double(rounds)), 15) / Models.hurry
+        }
+    }
+
+    /// Gets the rest of a file into its part, whatever is there of it already, and leaves it there whole and
+    /// right. The places send the same bytes, so one can go on from where another stopped. The checksum has
+    /// the last word on that.
+    nonisolated private static func complete(_ part: URL, of file: ModelFile, from sources: [ModelSource], patience: inout Patience,
+                                             moved: @escaping @Sendable (Int64) -> Void) async throws {
+        struct Place {
+            let source: ModelSource
+            /// What it called the file when it last sent some of it.
+            var tag: String?
+            /// It is asked for the rest of the file it called that, until it once has none by that name.
+            var keepsTag = true
+            /// It has not sent the rest when asked for it: only the whole file can be asked of it.
+            var wholeOnly = false
+            /// How often what was here had to give way to a new beginning from it.
+            var restarts = 0
+            var wasWrong = false
+        }
+        var places = sources.map { Place(source: $0) }
+        var at = 0
+        // The address of whatever sent the last piece of the part, and how many pieces it is made of.
+        var sender: URL?
+        var pieces = 1
+        // Pieces of several places did not make the file once: from then on they are kept apart.
+        var apart = false
+        var failure: Error = FetchProblem.wrong
+        patience.begin()
+        while true {
+            try Task.checkCancellation()
+            var have = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? NSNumber)?.int64Value
+            if have != file.size {
+                guard !places.isEmpty else { throw failure }
+                at %= places.count
+                if let some = have, some > file.size { have = nil }
+                // One that can go on is asked before one that would have to begin again.
+                if have != nil, places[at].wholeOnly, let better = places.firstIndex(where: { !$0.wholeOnly }) { at = better }
+                let place = places[at]
+                let from = place.wholeOnly || (apart && sender != place.source.base) ? 0 : have ?? 0
+                let tag = from > 0 && place.keepsTag ? place.tag : nil
+                let restartable = !places.indices.contains { $0 != at && !places[$0].wholeOnly }
+                let fetch = Fetch(place.source.address(of: file.path), size: file.size, to: part, from: from, tag: tag, restartable: restartable, progress: moved)
+                var problem: Error?
+                do { try await fetch.run() } catch { problem = error }
+                var isRest = fetch.began == from
+                if case FetchProblem.notTheRest? = problem { isRest = false }
+                if tag != nil, !isRest { places[at].keepsTag = false }
+                if fetch.came > 0 {
+                    patience.moved()
+                    sender = place.source.base
+                    places[at].tag = fetch.tag
+                    if fetch.began == 0 {
+                        pieces = 1
+                        if (have ?? 0) > 0 { places[at].restarts += 1 }
+                    } else {
+                        pieces += 1
+                    }
+                }
+                if let problem {
+                    try Task.checkCancellation()
+                    failure = problem
+                    switch problem {
+                    case FetchProblem.disk(let why):
+                        throw why
+                    case FetchProblem.notTheRest where from > 0:
+                        // Asked by its name, it may have been that alone.
+                        if tag == nil { places[at].wholeOnly = true }
+                        continue
+                    case FetchProblem.notTheRest, FetchProblem.wrong:
+                        places.remove(at: at)
+                        continue
+                    case FetchProblem.answer(let code) where (400..<500).contains(code) && code != 408 && code != 429:
+                        places.remove(at: at)
+                        continue
+                    default:
+                        break
+                    }
+                    if places[at].restarts > 1 {
+                        // It can only begin again, and the line does not hold for as long as that takes.
+                        places.remove(at: at)
+                    } else if fetch.came == 0 {
+                        // The next place is asked at once, and only when none has answered is there a wait.
+                        at += 1
+                        if at < places.count { continue }
+                    }
+                    guard !places.isEmpty, let wait = patience.next() else { throw failure }
+                    try await Task.sleep(for: .seconds(wait))
+                    continue
+                }
+            }
+            if await Task.detached(operation: { Self.matches(part, file) }).value { return }
+            try FileManager.default.removeItem(at: part)
+            failure = FetchProblem.wrong
+            // Nobody here sent it: it was left by an earlier run.
+            guard let sender, let last = places.firstIndex(where: { $0.source.base == sender }) else { continue }
+            // Pieces that do not fit are fetched once more as one. What came in one piece and is wrong is wrong.
+            if pieces > 1, !places[last].wasWrong {
+                places[last].wasWrong = true
+                apart = true
+                at = last
+            } else {
+                places.remove(at: last)
+            }
         }
     }
 
@@ -367,6 +489,7 @@ final class Models: NSObject {
                 }
             }
             guard let self else { return }
+            self.sweep(folder)
             self.extraTasks[extra] = nil
             self.extraProgress[extra] = nil
             if let problem, !problem.isEmpty { self.extraProblems[extra] = problem }
@@ -389,10 +512,7 @@ final class Models: NSObject {
     func remove(_ extra: Extra) {
         stop(extra)
         if extra == .cleanup { Polisher.shared.forget() }
-        let folder = Self.folder(extra)
-        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)) == nil {
-            try? FileManager.default.removeItem(at: folder)
-        }
+        clear(Self.folder(extra), fetching: isFetching(extra))
         extraProblems[extra] = nil
         told()
     }
@@ -439,17 +559,26 @@ final class Models: NSObject {
         guard engine != .mac else { return }
         stop(engine)
         Scribes.shared.forget(engine)
-        // To the Trash, so that a model put here by hand can be had back. A test run's copy is just deleted.
-        let folder = Self.folder(engine)
-        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)) == nil {
-            try? FileManager.default.removeItem(at: folder)
-        }
+        clear(Self.folder(engine), fetching: isFetching(engine))
         here[engine] = nil
         problems[engine] = nil
         Preferences.shared.settleLanguage()
         // What timed the words of the Transcribe models has no use once the last of them is gone.
         if engine.wantsWordFiles, !Engine.allCases.contains(where: { $0.wantsWordFiles && has($0) }) { removeWordFiles() }
         told()
+    }
+
+    /// To the Trash, so that a model put here by hand can be had back. A test run's copy is just deleted.
+    private func clear(_ folder: URL, fetching: Bool) {
+        if App.scratchHome != nil || (try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)) == nil {
+            try? FileManager.default.removeItem(at: folder)
+        }
+        if fetching { cleared.insert(folder) }
+    }
+
+    /// A download that is stopped because its folder goes may write once more before it ends.
+    private func sweep(_ folder: URL) {
+        if cleared.remove(folder) != nil { try? FileManager.default.removeItem(at: folder) }
     }
 
     nonisolated static func matches(_ url: URL, _ file: ModelFile) -> Bool {
@@ -465,54 +594,166 @@ final class Models: NSObject {
     }
 }
 
-enum FetchProblem: Error { case wrong, answer(Int) }
+enum FetchProblem: Error {
+    /// It cannot be the file that was asked for.
+    case wrong
+    /// A web page came in its place, as from a network that wants a password first.
+    case page
+    /// What came is not what follows what is here.
+    case notTheRest
+    case answer(Int)
+    case disk(Error)
+}
 
-/// One file from the network into a temporary file, saying how much has come.
-final class Fetch: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// One file from the network, or the rest of one, written to the end of what is here of it.
+final class Fetch: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let url: URL
+    private let size: Int64
+    private let part: URL
+    private let restartable: Bool
     private let progress: @Sendable (Int64) -> Void
-    private var done: CheckedContinuation<URL, Error>?
-    private var kept: URL?
+    private var handle: FileHandle?
+    private var problem: Error?
+    private var told: Int64 = 0
+    private var done: CheckedContinuation<Void, Error>?
+    private var ended: Result<Void, Error>?
+    /// Where in the file the answer began, and how much of it has come.
+    private(set) var began: Int64
+    private(set) var came: Int64 = 0
+    /// What the place calls the file as it is now, when it says so for certain.
+    private(set) var tag: String?
 
-    private init(progress: @escaping @Sendable (Int64) -> Void) { self.progress = progress }
+    /// `from` is how much of the file is here. A place that sends the whole file when it is asked for the rest
+    /// is only listened to when it is `restartable`: what is here is then thrown away.
+    init(_ url: URL, size: Int64, to part: URL, from: Int64 = 0, tag: String? = nil, restartable: Bool = true, progress: @escaping @Sendable (Int64) -> Void) {
+        self.url = url
+        self.size = size
+        self.part = part
+        began = from
+        self.tag = tag
+        self.restartable = restartable
+        self.progress = progress
+    }
 
-    static func file(_ url: URL, progress: @escaping @Sendable (Int64) -> Void) async throws -> URL {
-        let fetch = Fetch(progress: progress)
-        let session = URLSession(configuration: .ephemeral, delegate: fetch, delegateQueue: nil)
+    /// Returns when the file is as long as it should be.
+    func run() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        // A place that says nothing for this long is as good as gone.
+        configuration.timeoutIntervalForRequest = 60 / Models.hurry
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let task = session.downloadTask(with: url)
-        return try await withTaskCancellationHandler {
+        var request = URLRequest(url: url)
+        // Lengths and places in the file are those of the file itself, not of a packed form of it.
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if began > 0 {
+            request.setValue("bytes=\(began)-", forHTTPHeaderField: "Range")
+            if let tag { request.setValue(tag, forHTTPHeaderField: "If-Range") }
+        }
+        let task = session.dataTask(with: request)
+        try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                fetch.done = continuation
-                task.resume()
+                // On the queue the answers come on: a task stopped before it began may have ended already.
+                session.delegateQueue.addOperation { [self] in
+                    if let ended { return continuation.resume(with: ended) }
+                    done = continuation
+                    task.resume()
+                }
             }
         } onCancel: {
             task.cancel()
         }
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
-        progress(totalBytesWritten)
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        do {
+            try judge(response)
+            try open()
+            completionHandler(.allow)
+        } catch {
+            problem = error
+            completionHandler(.cancel)
+        }
     }
 
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // The file is gone when this returns, so it is moved somewhere of its own first.
-        let to = FileManager.default.temporaryDirectory.appendingPathComponent("dotspeak-" + UUID().uuidString)
-        if (try? FileManager.default.moveItem(at: location, to: to)) != nil { kept = to }
+    /// Whether what is about to come is the file, or the rest of it. Nothing here is touched before that is known.
+    private func judge(_ response: URLResponse) throws {
+        let answer = response as? HTTPURLResponse
+        switch answer?.statusCode ?? 200 {
+        case 206:
+            guard let range = answer?.value(forHTTPHeaderField: "Content-Range"), Self.begins(range, of: size) == began else { throw FetchProblem.notTheRest }
+        case 200..<300:
+            let packed = answer?.value(forHTTPHeaderField: "Content-Encoding").map { $0.lowercased() != "identity" } ?? false
+            let length = packed ? -1 : response.expectedContentLength
+            if length != size {
+                if response.mimeType == "text/html" { throw FetchProblem.page }
+                if length >= 0 { throw FetchProblem.wrong }
+            }
+            guard began == 0 || restartable else { throw FetchProblem.notTheRest }
+            began = 0
+        case 416:
+            throw FetchProblem.notTheRest
+        case let code:
+            throw FetchProblem.answer(code)
+        }
+        // A tag that is only roughly right does not say that two pieces belong together.
+        tag = answer?.value(forHTTPHeaderField: "ETag").flatMap { $0.hasPrefix("\"") ? $0 : nil }
+    }
+
+    /// Where the bytes of "bytes 100-999/1000" begin, when they are of a file of this length.
+    static func begins(_ range: String, of size: Int64) -> Int64? {
+        let words = range.split(whereSeparator: { " -/".contains($0) })
+        guard words.count == 4, words[0].lowercased() == "bytes", words[3] == "*" || Int64(words[3]) == size else { return nil }
+        return Int64(words[1])
+    }
+
+    private func open() throws {
+        do {
+            if !FileManager.default.fileExists(atPath: part.path) { try Data().write(to: part) }
+            let handle = try FileHandle(forWritingTo: part)
+            self.handle = handle
+            try handle.truncate(atOffset: UInt64(began))
+        } catch {
+            throw FetchProblem.disk(error)
+        }
+        told = began
+        progress(began)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard problem == nil else { return }
+        // The line waits for the disk. What came meanwhile would pile up in memory.
+        dataTask.suspend()
+        defer { dataTask.resume() }
+        do {
+            try handle?.write(contentsOf: data)
+        } catch {
+            problem = FetchProblem.disk(error)
+            dataTask.cancel()
+            return
+        }
+        came += Int64(data.count)
+        let have = began + came
+        if have - told >= 1 << 18 {
+            told = have
+            progress(min(have, size))
+        }
+        if have > size { dataTask.cancel() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let continuation = done
-        done = nil
-        if let error {
-            continuation?.resume(throwing: error)
-        } else if let answer = task.response as? HTTPURLResponse, !(200..<300).contains(answer.statusCode) {
-            if let kept { try? FileManager.default.removeItem(at: kept) }
-            continuation?.resume(throwing: FetchProblem.answer(answer.statusCode))
-        } else if let kept {
-            continuation?.resume(returning: kept)
+        try? handle?.close()
+        let result: Result<Void, Error>
+        if let problem {
+            result = .failure(problem)
+        } else if handle != nil, began + came >= size {
+            result = .success(())
         } else {
-            continuation?.resume(throwing: FetchProblem.wrong)
+            result = .failure(error ?? URLError(.networkConnectionLost))
         }
+        ended = result
+        done?.resume(with: result)
+        done = nil
     }
 }
 

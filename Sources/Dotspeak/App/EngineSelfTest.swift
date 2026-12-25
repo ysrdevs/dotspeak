@@ -121,6 +121,13 @@ enum EngineSelfTest {
         return wanted.isEmpty ? 1 : Double(found) / Double(wanted.count)
     }
 
+    /// One file from one place, into a file of its own.
+    private static func fetch(_ file: ModelFile, from source: ModelSource) async throws -> URL {
+        let to = FileManager.default.temporaryDirectory.appendingPathComponent("dotspeak-check-" + UUID().uuidString)
+        try await Fetch(source.address(of: file.path), size: file.size, to: to) { _ in }.run()
+        return to
+    }
+
     static func run() async -> Int {
         guard App.scratchHome != nil, App.environment["DOTSPEAK_MODEL_SOURCE"]?.hasPrefix("file://") == true else {
             print("needs DOTSPEAK_HOME=<scratch> and DOTSPEAK_MODEL_SOURCE=file:///<folder of models>/")
@@ -145,6 +152,13 @@ enum EngineSelfTest {
                 note("\(name): no files to fetch, not checked")
                 continue
             }
+            // Taken away while it is on its way, it leaves nothing.
+            Models.shared.fetch(engine)
+            try? await Task.sleep(for: .milliseconds(150))
+            let coming = FileManager.default.fileExists(atPath: Models.folder(engine).path)
+            Models.shared.remove(engine)
+            while Models.shared.isFetching(engine) { try? await Task.sleep(for: .milliseconds(5)) }
+            check(coming && !FileManager.default.fileExists(atPath: Models.folder(engine).path) && Models.shared.problems[engine] == nil, "\(name): removed in the middle of its download, nothing of it is left")
             // Fetched as the app fetches it.
             check(!Models.shared.has(engine), "\(name): not here before it is fetched")
             var steps = 0
@@ -314,9 +328,9 @@ enum EngineSelfTest {
         }
         // With --network: one small file from where the app really fetches it, to see that the address answers
         // and what comes is what is expected.
-        if CommandLine.arguments.contains("--network"), let small = Engine.parakeetFiles.first(where: { $0.path == "parakeet_vocab.json" }), let from = URL(string: Engine.parakeetSource + small.path) {
+        if CommandLine.arguments.contains("--network"), let small = Engine.parakeetFiles.first(where: { $0.path == "parakeet_vocab.json" }) {
             do {
-                let file = try await Fetch.file(from) { _ in }
+                let file = try await fetch(small, from: ModelSource(URL(string: Engine.parakeetSource)!))
                 check(Models.matches(file, small), "network: Parakeet's word list comes from Hugging Face as it was when the model was added")
                 try? FileManager.default.removeItem(at: file)
             } catch {
@@ -333,7 +347,7 @@ enum EngineSelfTest {
                 for file in model.files where file.size < 1_000_000 {
                     guard let first else { break }
                     asked += 1
-                    if let fetched = try? await Fetch.file(first.address(of: file.path), progress: { _ in }) {
+                    if let fetched = try? await fetch(file, from: first) {
                         if Models.matches(fetched, file) { right += 1 }
                         try? FileManager.default.removeItem(at: fetched)
                     }
@@ -343,7 +357,7 @@ enum EngineSelfTest {
                 let mirror = ModelSource(base, flat: true)
                 for file in model.files where file.path == "vocab.json" || file.path == "Decoder8.mlmodelc/analytics/coremldata.bin" {
                     do {
-                        let fetched = try await Fetch.file(mirror.address(of: file.path)) { _ in }
+                        let fetched = try await fetch(file, from: mirror)
                         check(Models.matches(fetched, file), "network: \(model.rawValue)'s \(file.path) comes from GitHub as the app expects it")
                         try? FileManager.default.removeItem(at: fetched)
                     } catch {
@@ -357,7 +371,7 @@ enum EngineSelfTest {
             check(wordsFirst?.base.host == "huggingface.co", "network: the word times come from Hugging Face first")
             var timed = 0
             for file in WordFiles.files where file.size < 1_000_000 {
-                guard let wordsFirst, let fetched = try? await Fetch.file(wordsFirst.address(of: file.path), progress: { _ in }) else { continue }
+                guard let wordsFirst, let fetched = try? await fetch(file, from: wordsFirst) else { continue }
                 if Models.matches(fetched, file) { timed += 1 }
                 try? FileManager.default.removeItem(at: fetched)
             }
@@ -366,7 +380,7 @@ enum EngineSelfTest {
                 let mirror = ModelSource(base, flat: true)
                 for file in WordFiles.files where file.path == "timing.json" || file.path == "Timing8.mlmodelc/model.mil" {
                     do {
-                        let fetched = try await Fetch.file(mirror.address(of: file.path)) { _ in }
+                        let fetched = try await fetch(file, from: mirror)
                         check(Models.matches(fetched, file), "network: the word times' \(file.path) comes from GitHub as the app expects it")
                         try? FileManager.default.removeItem(at: fetched)
                     } catch {
@@ -375,7 +389,7 @@ enum EngineSelfTest {
                 }
             }
             do {
-                let file = try await Fetch.file(URL(string: Engine.parakeetSource + "no-such-file.bin")!) { _ in }
+                let file = try await fetch(ModelFile("no-such-file.bin", 1, ""), from: ModelSource(URL(string: Engine.parakeetSource)!))
                 try? FileManager.default.removeItem(at: file)
                 check(false, "network: a file that is not there is an error")
             } catch {

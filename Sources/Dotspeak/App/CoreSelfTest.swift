@@ -37,6 +37,7 @@ enum CoreSelfTest {
         await fixing()
         await editing()
         await running()
+        await FetchSelfTest.run()
         about()
         history()
         recordings()

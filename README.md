@@ -41,7 +41,7 @@ The first time it opens, Dotspeak shows the three models with a Download button 
 
 ![The introduction's models page: the three models, one in use, one downloading and one not yet downloaded, and under them the model that tidies](docs/models.png)
 
-In Settings, **Models** has a Download button for each too, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. Remove puts its files in the Trash.
+In Settings, **Models** has a Download button for each too, and **Written down by** picks the one in use. A model is downloaded once and runs on this Mac. A download that is cut off goes on from where it was, by itself or the next time you press Download. Remove puts its files in the Trash.
 
 **Language** can be a language, the Mac's own, or **Automatic**. The list holds only the languages the chosen model knows. With Automatic a model tells which of its languages is spoken, one dictation at a time. macOS's own recognition cannot do that, and listens for the Mac's language.
 

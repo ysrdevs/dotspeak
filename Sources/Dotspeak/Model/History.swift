@@ -97,28 +97,68 @@ final class History {
     }
 }
 
+/// What writes times, days and counts the way this Mac has them. Making one of these takes far longer than using
+/// it, so they are kept for as long as the region, its clock and the time zone stay what they are.
+final class Formats: @unchecked Sendable {
+    /// The time of day: "9:41 AM", or "09:41".
+    let clock: DateFormatter
+    /// A day of this year, and of another one: "3 Mar", "3 Mar 2025".
+    let day: DateFormatter
+    let year: DateFormatter
+    let number: NumberFormatter
+    private let region: Locale
+    private let zone: TimeZone
+
+    private init(region: Locale, zone: TimeZone) {
+        func dates(_ set: (DateFormatter) -> Void) -> DateFormatter {
+            let formatter = DateFormatter()
+            formatter.locale = region
+            formatter.timeZone = zone
+            set(formatter)
+            return formatter
+        }
+        clock = dates {
+            $0.dateStyle = .none
+            $0.timeStyle = .short
+        }
+        day = dates { $0.setLocalizedDateFormatFromTemplate("d MMM") }
+        year = dates { $0.setLocalizedDateFormatFromTemplate("d MMM y") }
+        number = NumberFormatter()
+        number.locale = region
+        number.numberStyle = .decimal
+        (self.region, self.zone) = (region, zone)
+    }
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var kept: Formats?
+    /// Debug: the region of a made-up Mac.
+    nonisolated(unsafe) static var region: () -> Locale = { .current }
+
+    /// The ones that hold now. A region is the same only when what the user set beside it is too, such as a
+    /// clock of 24 hours.
+    static var now: Formats {
+        lock.withLock {
+            let region = region(), zone = NSTimeZone.default
+            if let kept, kept.region == region, kept.zone == zone { return kept }
+            let made = Formats(region: region, zone: zone)
+            kept = made
+            return made
+        }
+    }
+}
+
 extension Words {
     /// When something happened, in a word or two: "9:41 AM", "Yesterday", "3 Mar".
     static func when(_ date: Date, now: Date = Date()) -> String {
         let calendar = Calendar.current
-        let formatter = DateFormatter()
-        if calendar.isDate(date, inSameDayAs: now) {
-            formatter.dateStyle = .none
-            formatter.timeStyle = .short
-            return formatter.string(from: date)
-        }
+        if calendar.isDate(date, inSameDayAs: now) { return time(date) }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now), calendar.isDate(date, inSameDayAs: yesterday) { return "Yesterday" }
-        formatter.setLocalizedDateFormatFromTemplate(calendar.isDate(date, equalTo: now, toGranularity: .year) ? "d MMM" : "d MMM y")
-        return formatter.string(from: date)
+        let formats = Formats.now
+        return (calendar.isDate(date, equalTo: now, toGranularity: .year) ? formats.day : formats.year).string(from: date)
     }
 
     /// The time of day alone: "9:41 AM".
-    static func time(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .none
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
-    }
+    static func time(_ date: Date) -> String { Formats.now.clock.string(from: date) }
 
     /// The day something happened on: "Today", "Yesterday", "3 Mar".
     static func day(_ date: Date, now: Date = Date()) -> String {
@@ -134,9 +174,7 @@ extension Words {
 
     /// A count with its noun: "1 word", "12 words".
     static func count(_ number: Int, _ one: String, _ many: String) -> String {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        return "\(formatter.string(from: number as NSNumber) ?? "\(number)") \(number == 1 ? one : many)"
+        "\(Formats.now.number.string(from: number as NSNumber) ?? "\(number)") \(number == 1 ? one : many)"
     }
 
     /// A clock for a dot display: "0:07".

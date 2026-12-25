@@ -21,6 +21,7 @@ enum CoreSelfTest {
         polish()
         keyLogic()
         words()
+        formats()
         panel()
         Typist.onPretendPaste = { text in
             pasteCount += 1
@@ -282,6 +283,57 @@ enum CoreSelfTest {
         check(Listener.level(rms: 0) == 0 && Listener.level(rms: 1) == 1 && abs(Listener.level(rms: 0.01) - 0.3) < 0.001, "meter: silence is nothing, a raised voice is full, a quiet word is in between")
         check(Listener.languageName(nil) == "Mac's Language" && !Listener.real, "listener: nothing is listened to in a test run")
         check(HoldKey.fn.keyCode == 63 && HoldKey.rightCommand.bit == 0x10 && HoldKey.none.keyCode == nil, "key: each key has its number and its own bit")
+    }
+
+    /// Times, days and counts are written with formatters that are kept: they say what new ones would, wherever
+    /// the Mac is and whatever its clock.
+    private static func formats() {
+        let now = Demo.clock
+        let calendar = Calendar.current
+        let (region, zone) = (Formats.region, NSTimeZone.default)
+        defer { (Formats.region, NSTimeZone.default) = (region, zone) }
+        /// What a formatter made for this one thing says.
+        func fresh(_ date: Date, _ template: String?) -> String {
+            let formatter = DateFormatter()
+            formatter.locale = Formats.region()
+            formatter.dateStyle = .none
+            formatter.timeStyle = .short
+            if let template { formatter.setLocalizedDateFormatFromTemplate(template) }
+            return formatter.string(from: date)
+        }
+        let first = calendar.date(from: calendar.dateComponents([.year], from: now))!
+        let last = first.addingTimeInterval(-3600)
+        func agree() -> Bool {
+            let number = NumberFormatter()
+            number.locale = Formats.region()
+            number.numberStyle = .decimal
+            return Words.time(now) == fresh(now, nil) && Words.when(now, now: now) == fresh(now, nil)
+                && Words.when(last, now: first.addingTimeInterval(40 * 86400)) == fresh(last, "d MMM y")
+                && Words.when(first, now: first.addingTimeInterval(40 * 86400)) == fresh(first, "d MMM")
+                && Words.count(12345, "word", "words") == "\(number.string(from: 12345)!) words"
+        }
+        check(agree() && Formats.now === Formats.now, "words: the formatters are kept, and say what new ones would")
+        var said: [String] = []
+        for name in ["en_US", "de_DE", "ar_EG", "ja_JP", "en_US@hours=h23", "en_US"] {
+            let before = Formats.now
+            Formats.region = { Locale(identifier: name) }
+            check(agree() && Formats.now !== before && Formats.now === Formats.now, "words: in \(name) they are made again, once")
+            said.append(Words.time(now))
+        }
+        check(said[0] == said[5] && Set(said).count > 2, "words: a time is written the way the region does")
+        var clock = Locale.Components(locale: Locale(identifier: "en_US"))
+        clock.hourCycle = .zeroToTwentyThree
+        let evening = calendar.date(bySettingHour: 21, minute: 41, second: 0, of: now)!
+        check(Words.time(evening).hasPrefix("9:41"), "words: a clock of 12 hours says 9:41 in the evening")
+        Formats.region = { Locale(components: clock) }
+        check(Words.time(evening) == "21:41" && agree(), "words: and one of 24 hours 21:41, in the same region")
+        let here = Words.time(evening)
+        NSTimeZone.default = TimeZone(secondsFromGMT: zone.secondsFromGMT(for: evening) + (zone.secondsFromGMT(for: evening) > 0 ? -5 : 5) * 3600)!
+        check(Words.time(evening) != here && Words.time(evening) == fresh(evening, nil), "words: in another time zone it is another time")
+        NSTimeZone.default = zone
+        check(Words.time(evening) == here, "words: and back home the one it was")
+        let days = [0, 1, 2].map { calendar.date(byAdding: .day, value: $0, to: now)! }
+        check(days.map { Words.day(now, now: $0) } == ["Today", "Yesterday", fresh(now, calendar.isDate(now, equalTo: days[2], toGranularity: .year) ? "d MMM" : "d MMM y")], "words: today is yesterday when the day turns, and its date after that")
     }
 
     // MARK: The small panel
@@ -1325,7 +1377,6 @@ enum CoreSelfTest {
         check(History.shared.entries.count == 8 && root.history.live[0]?.text.stringValue == Demo.said[1].text, "history page: its other button deletes it")
         root.history.confirmClear()
         check(History.shared.entries.isEmpty && root.history.live.isEmpty && root.history.clear.isHidden, "history page: clearing leaves nothing")
-
         Demo.fillRecordings()
         DropHead.pretendedWriter = .nano
         window.show(.recordings)

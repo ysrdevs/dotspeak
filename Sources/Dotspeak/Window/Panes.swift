@@ -319,7 +319,10 @@ final class HistoryPane: Page {
 
         struct Day: Equatable {
             var y: CGFloat
-            var title: String
+            var date: Date
+            var now: Date
+            /// Put into words only for a heading that is seen: a long list has hundreds.
+            var title: String { Words.day(date, now: now) }
         }
 
         static let heading: CGFloat = 32
@@ -338,7 +341,7 @@ final class HistoryPane: Page {
             for date in dates {
                 let day = calendar.startOfDay(for: date)
                 if day != last {
-                    days.append(Day(y: height, title: Words.day(date, now: now)))
+                    days.append(Day(y: height, date: date, now: now))
                     height += Self.heading
                     last = day
                 }

@@ -32,6 +32,9 @@ enum MicPermission {
         }
     }
 
+    /// The same as last heard, for whoever draws: asking can take longer than a frame.
+    @MainActor static var known = Answer { state }
+
     /// Has macOS put its question to the user. `done` hears the answer on the main thread.
     static func request(_ done: @escaping (Bool) -> Void) {
         requests += 1

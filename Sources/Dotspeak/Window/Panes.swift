@@ -2025,7 +2025,7 @@ final class SettingsPane: Page {
         globeRow?.isHidden = key != .fn
         bottom.isOn = preferences.panelAtBottom
         words.isOn = preferences.showsWords
-        let state = LoginItem.state
+        let state = LoginItem.known.state ?? .off
         login.isOn = state != .off
         loginRow?.detail.stringValue = state == .needsApproval ? "Waiting to be allowed in System Settings" : ""
         updates.isOn = preferences.checksForUpdates

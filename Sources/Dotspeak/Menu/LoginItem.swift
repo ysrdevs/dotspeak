@@ -18,7 +18,7 @@ enum LoginItem {
 
     /// Debug: in a scratch home, DOTSPEAK_LOGIN=on, off or approval shows the switch as it looks in that state, for
     /// a picture. Nothing is asked of macOS for it.
-    private static let pretended: State? = {
+    nonisolated private static let pretended: State? = {
         guard App.scratchHome != nil else { return nil }
         switch App.environment["DOTSPEAK_LOGIN"] {
         case "on": return .on
@@ -28,7 +28,7 @@ enum LoginItem {
         }
     }()
 
-    static var state: State {
+    nonisolated static var state: State {
         if let pretended { return pretended }
         switch SMAppService.mainApp.status {
         case .enabled: return .on
@@ -37,12 +37,16 @@ enum LoginItem {
         }
     }
 
+    /// The same as last heard, for whoever draws: asking can take longer than half a frame.
+    static var known = Answer { state }
+
     /// Adds the app to the login items or takes it out. Returns what went wrong, in words, or nil.
     @discardableResult
     static func set(_ on: Bool) -> String? {
         requests += 1
         // A test run lives in a scratch folder and must leave the real list alone, whatever it clicks.
         guard App.scratchHome == nil else { return "Not changed in a test run" }
+        defer { known.learn(state) }
         do {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
             return nil

@@ -294,7 +294,7 @@ final class RootView: FlippedView {
         if changed { window?.makeFirstResponder(self) }
         // The first time it begins at the greeting. The way back to the set-up leads to what is still missing.
         if changed, pane == .welcome {
-            welcome.go(to: Preferences.shared.welcomed && Setup.missing ? .access : .hello, moving: false)
+            welcome.go(to: Preferences.shared.welcomed && Setup.missingNow ? .access : .hello, moving: false)
         }
         self.pane = pane
         refresh()

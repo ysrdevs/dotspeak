@@ -22,6 +22,8 @@ final class RoundButton: NSView {
     /// A symbol shown for a moment in place of the usual one, to say the thing was done.
     private var done: String? { didSet { redraw() } }
     private var doneCount = 0
+    /// Whether it looks as it did when it was made: no pointer on it, not held down, and no tick showing.
+    var isAtRest: Bool { !hovering && !pressed && done == nil }
 
     init(symbol: String, help: String, action: (() -> Void)? = nil) {
         self.symbol = symbol

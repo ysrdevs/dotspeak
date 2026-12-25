@@ -41,7 +41,7 @@ enum CoreSelfTest {
         about()
         history()
         recordings()
-        await SpellingSelfTest.recordings()
+        SpellingSelfTest.recordings()
         pages()
         return SelfTest.finish()
     }

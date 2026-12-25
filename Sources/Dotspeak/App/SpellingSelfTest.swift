@@ -80,7 +80,8 @@ enum SpellingSelfTest {
     private static let pieces = [
         "git", "hub", "hubs", "a", "ss", "s", "straße", "STRASSE", "strasse", "STRAẞE", "ß", "ẞ", "ſ", "ſt", "ﬁn", "fin", "ﬀ", "i", "I", "İ", "ı", "istanbul", "İstanbul", "ISTANBUL", "ısı",
         "caf\u{E9}", "cafe\u{301}", "CAF\u{C9}", "cafe", "\u{E9}", "e\u{301}", "\u{301}", "n\u{303}o", "\u{F1}o", "\u{212A}elvin", "kelvin", "\u{212B}", "\u{E5}", "ŉ", "ΐ", "ǆ", "ǅ", "σοφος", "σοφός", "ΣΟΦΟΣ", "ς", "Σ", "σ", "Москва", "МОСКВА", "йод", "и\u{306}од",
-        "محمد", "مُحَمَّد", "北京", "北", "你好", "東京", "とうきょう", "トウキョウ", "が", "か\u{3099}", "한국", "हिन्दी", "ไทย",
+        "محمد", "مُحَمَّد", "北京", "北", "你好", "東京", "とうきょう", "トウキョウ", "が", "か\u{3099}", "한국", "\u{1112}\u{1161}\u{11AB}", "हिन्दी", "ไทย", "שָׁלוֹם", "שלום", "ქართული", "ᲥᲐᲠᲗᲣᲚᲘ", "ꭰꮃ", "ᎠᎳ", "𐐨𐐩", "𐐀𐐁",
+        "Việt", "Vie\u{323}\u{302}t", "ijs", "IJS", "ĳs", "Ĳs", "i\u{307}", "J\u{30C}", "ǰ", "l’été", "l'ÉTÉ", "Þór", "ÞÓR", "ᾳ", "ΑΙ", "ᾼ",
         "c++", "C#", ".net", "node.js", "a.b", "a*b", "(x)", "[y", "y]", "{2}", "^", "$", "$1", "\\", "\\1", "\\b", "|", "?", "x|y", "\\E", "\\Q", "-", "--", "a-b", "'", "o’neil", "o'neil", "1", "2x", "٣", "½", "²", "_", "_a",
         "🙂", "👩‍👩‍👧", "🇨🇦", "👍🏽", "\u{200D}", "\u{200B}", "\u{FE0F}", "\u{0}", "insert", "insert a", "literally", "comma", "new line",
     ]
@@ -112,6 +113,8 @@ enum SpellingSelfTest {
         }
         // What one is written as, another is heard as.
         if terms.count > 1, Bool.random(using: &chance) { terms[0].heard.append(terms[1].write) }
+        // And a part of one is a word of its own.
+        if terms.count > 2, Bool.random(using: &chance) { terms[1].heard.append(String(terms[2].write.prefix(Int.random(in: 1...3, using: &chance)))) }
         let snippets = (0..<Int.random(in: 0...3, using: &chance)).map { _ in Snippet(trigger: phrase(&chance, 1...2), text: phrase(&chance, 0...3)) }
         let known = terms.flatMap { [$0.write] + $0.heard } + snippets.map { "insert " + $0.trigger }
         var text = ""
@@ -163,11 +166,26 @@ enum SpellingSelfTest {
             let (text, terms, snippets) = made(seed)
             let spelled = Rules.spell(text, terms), want = Plain.spell(text, terms)
             if !same(spelled, want) { wrong.add("spell \(text.debugDescription) \(terms.map { [$0.write] + $0.heard }): \(spelled.debugDescription), not \(want.debugDescription)") }
-            let aside = Rules.setAside(text, snippets, Rules.Triggers.of(snippets), literally: seed % 2 == 0), plain = Plain.setAside(text, snippets, literally: seed % 2 == 0)
+            let aside = Rules.setAside(text, Rules.Triggers.of(snippets), literally: seed % 2 == 0), plain = Plain.setAside(text, snippets, literally: seed % 2 == 0)
             if !same(aside.text, plain.text) || !aside.kept.elementsEqual(plain.kept, by: same) { wrong.add("set aside \(text.debugDescription) \(snippets.map(\.trigger)): \(aside.text.debugDescription), not \(plain.text.debugDescription)") }
             if !same(want, text) || !plain.kept.isEmpty { wrong.count() }
         }
         check(wrong.all.isEmpty && wrong.changed > cases / 3, "spelling: \(cases) made-up texts and dictionaries come out as they do the plain way, \(wrong.changed) of them changed" + (wrong.all.first.map { ": \($0)" } ?? ""))
+
+        // Every letter that has another case, on its own and in a word, in each of its cases.
+        let cased = (0...0x10FFFF).compactMap(Unicode.Scalar.init).filter { $0.properties.changesWhenUppercased || $0.properties.changesWhenLowercased || $0.properties.changesWhenTitlecased || $0.properties.changesWhenCaseFolded }
+        let missed = Wrong()
+        DispatchQueue.concurrentPerform(iterations: cased.count) { index in
+            let letter = String(cased[index]), all = [letter, letter.uppercased(), letter.lowercased(), cased[index].properties.titlecaseMapping, letter.uppercased().lowercased()]
+            let text = all.map { "\($0) x\($0)y" }.joined(separator: ", ")
+            for one in Set(all.map { Array($0.utf8) }).map({ String(decoding: $0, as: UTF8.self) }) {
+                let terms = [Term(write: "·", heard: [one, "x\(one)y"])]
+                let got = Rules.spell(text, terms), want = Plain.spell(text, terms)
+                if !same(got, want) { missed.add("\(one.debugDescription) in \(text.debugDescription): \(got.debugDescription), not \(want.debugDescription)") }
+                if !same(want, text) { missed.count() }
+            }
+        }
+        check(missed.all.isEmpty && cased.count > 2500 && missed.changed >= cased.count, "spelling: so does every letter that has another case (\(cased.count))" + (missed.all.first.map { ": \($0)" } ?? ""))
 
         let odd: [(String, [Term])] = [
             ("ship it to the STRASSE, Straße and STRAẞE", [Term(write: "Straße", heard: ["strasse"])]),
@@ -203,6 +221,14 @@ enum SpellingSelfTest {
         let kept = Rules.Speller.of(terms)
         check(kept.spell(said) == (0..<300).map { "Name\($0)X" }.joined(separator: " ") && kept.kept > 0 && kept.kept <= Rules.Phrases.most, "spelling: however many words are spelled, only so many patterns are kept")
 
+        // One dictionary asked by every thread at once, with more words than are kept.
+        let mixed = Wrong()
+        DispatchQueue.concurrentPerform(iterations: 200) { turn in
+            let numbers = (0..<40).map { ($0 * 7 + turn * 13) % 300 }
+            if Rules.spell(numbers.map { "heard\($0)" }.joined(separator: " "), terms) != numbers.map { "Name\($0)X" }.joined(separator: " ") { mixed.add("\(turn)") }
+        }
+        check(mixed.all.isEmpty && Rules.Speller.of(terms).kept <= Rules.Phrases.most, "spelling: every thread asking at once is answered right")
+
         // Making a pattern is what takes the time, so they are counted.
         var options = Rules.Options()
         options.terms = names(200)
@@ -222,15 +248,7 @@ enum SpellingSelfTest {
     }
 
     @MainActor
-    static func recordings() async {
-        let store = Recordings.shared, terms = Preferences.shared.terms
-        store.clear()
-        defer {
-            Recordings.pretendedWriter = nil
-            Preferences.shared.terms = terms
-            store.clear()
-        }
-
+    static func recordings() {
         let list = names(20), long = speech(1500, names: 20)
         var before = Rules.patternsMade
         _ = Recordings.recording(from: long, name: "a.m4a", date: Demo.clock, terms: list)
@@ -244,60 +262,5 @@ enum SpellingSelfTest {
               && one.timed.map(\.text) == brief.words.map { $0.text.hasPrefix("heard") ? Plain.spell($0.text, few) : $0.text } && one.timed.map(\.start) == brief.words.map(\.start), "spelling: its words, its lines and its text are spelled as they always were")
         let accents = Transcript(text: "caf\u{E9} cafe\u{301}", words: [Word(text: "caf\u{E9}", start: 0, end: 1), Word(text: "cafe\u{301}", start: 1, end: 2)], passages: [], duration: 2, engine: .nano, language: nil)
         check(Recordings.recording(from: accents, name: "a.m4a", date: Demo.clock, terms: [Term(write: "Coffee", heard: ["caf\u{E9}"])]).timed.map { Array($0.text.utf8) } == [Array("Coffee".utf8), Array("cafe\u{301}".utf8)], "spelling: a word is not answered for one that only looks the same")
-
-        // Whole recordings, with no model: what the list and the card show at every change.
-        var seen: [String] = []
-        let watch = NotificationCenter.default.addObserver(forName: Recordings.changed, object: nil, queue: nil) { _ in
-            MainActor.assumeIsolated { seen.append("\(store.work?.name ?? "-") \(store.entries.count)") }
-        }
-        defer { NotificationCenter.default.removeObserver(watch) }
-        func file(_ name: String) -> URL { URL(fileURLWithPath: "/nowhere/\(name).m4a") }
-        func settled() async { for _ in 0..<6000 where store.work != nil || !store.waiting.isEmpty { try? await Task.sleep(nanoseconds: 5_000_000) } }
-        /// Waits until the words of the one being written are being spelled, which the main thread can only see
-        /// when it is not the one that spells them.
-        func spelling(since before: Int) async -> Bool {
-            for _ in 0..<6000 where Rules.patternsMade == before { try? await Task.sleep(nanoseconds: 1_000_000) }
-            return store.work != nil && Rules.patternsMade > before
-        }
-        Preferences.shared.terms = names(20)
-        Recordings.pretendedWriter = { _ in .success(speech(60, names: 20)) }
-        store.take([file("a"), file("b")])
-        await settled()
-        check(store.entries.map(\.name) == ["b.m4a", "a.m4a"] && store.entries.allSatisfy { $0.text.contains("Name4X,") } && store.problem == nil, "spelling: two recordings are spelled, one after the other")
-        check(seen == ["a.m4a 0", "- 1", "b.m4a 1", "- 2", "- 2"], "spelling: and the card goes from one to the next with nothing between (\(seen.joined(separator: ", ")))")
-        store.clear()
-
-        // Long enough, with a dictionary big enough, to be caught in the middle.
-        let slow = speech(6000, names: 250)
-        Recordings.pretendedWriter = { url in .success(url.lastPathComponent == "slow.m4a" ? slow : speech(60, names: 20)) }
-        Preferences.shared.terms = names(250)
-        before = Rules.patternsMade
-        store.take([file("slow"), file("after")])
-        var caught = await spelling(since: before)
-        store.stop()
-        let stopping = store.work?.stopping == true
-        await settled()
-        check(caught && stopping && store.entries.isEmpty && store.problem == nil, "spelling: the app goes on while a recording is spelled, and one stopped then is not kept")
-
-        Preferences.shared.terms = names(251)
-        before = Rules.patternsMade
-        store.take([file("slow"), file("after")])
-        caught = await spelling(since: before)
-        Preferences.shared.terms = [Term(write: "Changed", heard: ["heard4"])]
-        await settled()
-        check(caught && store.entries.count == 2 && store.entries[1].text.contains("Name4X,") && !store.entries[1].text.contains("Changed") && store.entries[0].text.contains("Changed,"), "spelling: a dictionary changed meanwhile holds from the next one on")
-        store.clear()
-
-        Preferences.shared.terms = names(252)
-        before = Rules.patternsMade
-        store.take([file("slow")])
-        caught = await spelling(since: before)
-        store.pretend(nil)
-        store.take([file("after")])
-        await settled()
-        // As long again as the one that was dropped takes.
-        _ = await Task.detached { Recordings.recording(from: slow, name: "a.m4a", date: Demo.clock, terms: names(252)) }.value
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        check(caught && store.entries.map(\.name) == ["after.m4a"], "spelling: one whose place was taken meanwhile is dropped")
     }
 }

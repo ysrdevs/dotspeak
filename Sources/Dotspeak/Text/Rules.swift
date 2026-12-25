@@ -131,10 +131,10 @@ enum Rules {
         let said = core(of: trimmed)
         let triggers = Triggers.of(options.snippets)
         if let whole = triggers.cores.firstIndex(where: { !$0.isEmpty && ($0 == said || "insert " + $0 == said) }) {
-            return options.snippets[whole].text
+            return triggers.snippets[whole].text
         }
 
-        let (text, kept) = setAside(trimmed, options.snippets, triggers, literally: english && options.commands)
+        let (text, kept) = setAside(trimmed, triggers, literally: english && options.commands)
         let tokens = text.split(whereSeparator: { $0.isWhitespace }).map { Token(text: String($0), core: core(of: String($0))) }
         var pieces: [Piece] = []
         var index = 0
@@ -193,9 +193,10 @@ enum Rules {
         static let most = 256
         private let bodies: [String?]
         private let tail: String
-        /// The phrases alone, wherever they stand, inside a word too. What a word begins and ends at takes
-        /// some two hundred times as long to make as the phrase, so that is made only for a phrase the text has.
-        private let loose: [NSRegularExpression?]
+        /// The same patterns, but only a 0 beside a phrase rules it out, and not every letter and digit there
+        /// is: that list takes a hundred times as long to make as all the rest. So these find whatever the
+        /// whole ones find and some more, and a whole one is made only when its quick one has found something.
+        private let quick: [NSRegularExpression?]
         private let lock = NSLock()
         private var whole: [Int: NSRegularExpression] = [:]
         var kept: Int { lock.withLock { whole.count } }
@@ -204,15 +205,19 @@ enum Rules {
         init(_ bodies: [String?], tail: String = "") {
             self.bodies = bodies
             self.tail = tail
-            loose = bodies.map { $0.flatMap(Rules.regex) }
+            quick = bodies.map { $0.flatMap { Rules.regex(Self.alone($0, "0") + tail) } }
         }
+
+        /// A phrase with none of `letters` right before it or after it.
+        private static func alone(_ body: String, _ letters: String) -> String { "(?<!" + letters + ")" + body + "(?!" + letters + ")" }
 
         /// The pattern of a phrase, or nil when the text does not have it.
         func pattern(_ index: Int, in text: String) -> NSRegularExpression? {
-            guard let body = bodies[index], loose[index]?.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil else { return nil }
+            guard let body = bodies[index] else { return nil }
+            if let quick = quick[index], quick.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) == nil { return nil }
             return lock.withLock {
                 if let made = whole[index] { return made }
-                guard let made = Rules.regex("(?<![\\p{L}\\p{N}])" + body + "(?![\\p{L}\\p{N}])" + tail) else { return nil }
+                guard let made = Rules.regex(Self.alone(body, "[\\p{L}\\p{N}]") + tail) else { return nil }
                 if whole.count >= Self.most { whole = [:] }
                 whole[index] = made
                 return made
@@ -276,18 +281,18 @@ enum Rules {
     final class Triggers: Sendable {
         private static let none = Triggers([])
         private static let last = Last<Triggers>()
-        private let triggers: [String]
+        let snippets: [Snippet]
         let cores: [String]
         let phrases: Phrases
 
         static func of(_ snippets: [Snippet]) -> Triggers {
             if snippets.isEmpty { return none }
-            return last.get({ $0.triggers.count == snippets.count && zip($0.triggers, snippets).allSatisfy { same($0, $1.trigger) } }) { Triggers(snippets.map(\.trigger)) }
+            return last.get({ $0.snippets.count == snippets.count && zip($0.snippets, snippets).allSatisfy { same($0.trigger, $1.trigger) && same($0.text, $1.text) } }) { Triggers(snippets) }
         }
 
-        private init(_ triggers: [String]) {
-            self.triggers = triggers
-            cores = triggers.map(core)
+        private init(_ snippets: [Snippet]) {
+            self.snippets = snippets
+            cores = snippets.map { core(of: $0.trigger) }
             phrases = Phrases(cores.map { core in
                 let words = core.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }
                 return words.isEmpty ? nil : "insert[\\s,]+" + words.joined(separator: "[\\s,.'’-]*")
@@ -298,11 +303,11 @@ enum Rules {
     private static let literal = regex("(?<![\\p{L}\\p{N}])literally[\\s,]+(\(commands.map { $0.said.joined(separator: "\\s+") }.joined(separator: "|")))(?![\\p{L}\\p{N}])")
 
     /// Takes out what is typed exactly, and leaves a numbered place for each.
-    static func setAside(_ text: String, _ snippets: [Snippet], _ triggers: Triggers, literally: Bool) -> (text: String, kept: [String]) {
+    static func setAside(_ text: String, _ triggers: Triggers, literally: Bool) -> (text: String, kept: [String]) {
         var text = text
         var kept: [String] = []
         // "insert my address", anywhere in a sentence.
-        for (index, snippet) in snippets.enumerated() {
+        for (index, snippet) in triggers.snippets.enumerated() {
             guard let pattern = triggers.phrases.pattern(index, in: text) else { continue }
             text = replace(pattern, in: text) { _ in
                 kept.append(snippet.text)

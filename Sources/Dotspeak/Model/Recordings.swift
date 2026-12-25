@@ -136,9 +136,6 @@ final class Recordings {
         told()
     }
 
-    /// Checks: what stands in for the model, so that a whole recording can be gone through with none.
-    static var pretendedWriter: (@Sendable (URL) async -> Result<Transcript, Refusal>)?
-
     // MARK: Taking a file
 
     /// Whether a file is one to write down, by the end of its name: sound, or a film.
@@ -221,8 +218,7 @@ final class Recordings {
         }
         let url = waiting.removeFirst()
         let name = url.lastPathComponent
-        let pretended = Self.pretendedWriter
-        guard case .success(let engine) = pretended == nil ? Desk.engine(for: nil) : .success(.nano) else {
+        guard case .success(let engine) = Desk.engine(for: nil) else {
             problem = Self.words(for: "no_model", name: name)
             discard(url)
             for url in waiting { discard(url) }
@@ -236,15 +232,10 @@ final class Recordings {
         told()
         let ask = Ask(file: url, model: engine.apiName, language: Self.language(for: engine), verbatim: false, words: engine.timesWords)
         Task {
-            let result = if let pretended { await pretended(url) } else {
-                await Desk.write(ask, gone: { raised.isUp }, progress: { share in
-                    DispatchQueue.main.async { MainActor.assumeIsolated { Recordings.shared.moved(raised, to: share) } }
-                })
-            }
-            // Working a long one out against a big dictionary takes a while, and the app goes on meanwhile.
-            let terms = Preferences.shared.terms
-            let made = await Task.detached(priority: .userInitiated) { result.map { Self.recording(from: $0, name: name, date: Date(), terms: terms) } }.value
-            self.finished(url, made, raised)
+            let result = await Desk.write(ask, gone: { raised.isUp }, progress: { share in
+                DispatchQueue.main.async { MainActor.assumeIsolated { Recordings.shared.moved(raised, to: share) } }
+            })
+            self.finished(url, result, raised)
         }
     }
 
@@ -254,16 +245,15 @@ final class Recordings {
         told()
     }
 
-    private func finished(_ url: URL, _ result: Result<Recording, Refusal>, _ raised: Flag) {
+    private func finished(_ url: URL, _ result: Result<Transcript, Refusal>, _ raised: Flag) {
         guard flag === raised else { return }
         let name = url.lastPathComponent
         flag = nil
         work = nil
         discard(url)
         switch result {
-        case .success where raised.isUp:
-            break
-        case .success(let recording):
+        case .success(let transcript):
+            let recording = Self.recording(from: transcript, name: name, date: Date(), terms: Preferences.shared.terms)
             if recording.words == 0 {
                 problem = "Nobody speaks in \(name)."
             } else {

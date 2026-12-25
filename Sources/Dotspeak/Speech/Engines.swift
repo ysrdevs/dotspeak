@@ -596,6 +596,15 @@ final class Scribes: @unchecked Sendable {
         work.async { [self] in load(engine) }
     }
 
+    /// For the self-tests: a made-up model in the place of a real one, until it is forgotten.
+    func pretend(_ made: Scribe, for engine: Engine) {
+        work.async { [self] in
+            scribe = made
+            self.engine = engine
+            lock.withLock { ready = engine }
+        }
+    }
+
     func forget(_ engine: Engine? = nil) {
         work.async { [self] in
             guard engine == nil || self.engine == engine else { return }

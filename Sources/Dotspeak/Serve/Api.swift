@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// Why a request was turned down, as the status to answer with and words for whoever asked.
@@ -19,6 +20,9 @@ struct Ask {
     var verbatim = false
     /// With the time of each word.
     var words = false
+    /// Handed over in the window. There is never more than one at a time, and it does not wait: only what
+    /// other programs send takes turns.
+    var byHand = false
 }
 
 extension Engine {
@@ -45,6 +49,31 @@ extension Engine {
         let name = name.lowercased().replacingOccurrences(of: "_", with: "-")
         return Engine.allCases.first { $0 != .mac && ($0.apiName == name || $0.folderName == name || $0.rawValue.lowercased() == name) }
             ?? ["parakeet": .parakeet, "nano": .nano, "transcribe2": .transcribe][name]
+    }
+}
+
+/// Lets a few do something at a time, in the order they came. Nothing is handed out that could get lost: whoever
+/// is among the first in the line has a turn, and is out of the line when the work is over, however it ended.
+final class Turns: @unchecked Sendable {
+    private let most: Int
+    private let lock = NSLock()
+    private var line: [Int] = []
+    private var last = 0
+
+    init(_ most: Int) { self.most = most }
+
+    /// Whoever is stopped while waiting has had no turn. Nobody tells when they stop, so they are asked.
+    func take<T>(stopped: () -> Bool, _ work: () async throws -> T) async throws -> T {
+        let me = lock.withLock {
+            last += 1
+            line.append(last)
+            return last
+        }
+        defer { lock.withLock { line.removeAll { $0 == me } } }
+        while !lock.withLock({ line.prefix(most).contains(me) }) {
+            guard !stopped(), (try? await Task.sleep(nanoseconds: 20_000_000)) != nil else { throw TranscriptProblem.stopped }
+        }
+        return try await work()
     }
 }
 
@@ -107,6 +136,20 @@ enum Desk {
         guard FileManager.default.fileExists(atPath: ask.file.path, isDirectory: &isFolder), !isFolder.boolValue else {
             return .failure(Refusal(status: 400, code: "no_file", message: "There is no file at \(ask.file.path)."))
         }
+        guard !ask.byHand else { return await written(ask, with: engine, language: language, gone: gone, progress: progress) }
+        // A file that never opens, like a pipe that nobody writes to, is waited for here, where it keeps no turn.
+        _ = try? await AVURLAsset(url: ask.file).loadTracks(withMediaType: .audio)
+        let result = try? await turns.take(stopped: gone) { await written(ask, with: engine, language: language, gone: gone, progress: progress) }
+        return result ?? .failure(left)
+    }
+
+    /// Reading a file holds up one of Swift's threads, of which there is one to a core, and each stretch being
+    /// written holds up one of the five to a core that macOS gives. With all of either held up nothing ends any
+    /// more. Half as many recordings as cores, of six stretches at the most, leave enough of both.
+    static let turns = Turns(max(ProcessInfo.processInfo.activeProcessorCount / 2, 1))
+
+    private static func written(_ ask: Ask, with engine: Engine, language: String?, gone: @escaping @Sendable () -> Bool,
+                                progress: (@Sendable (Double) -> Void)?) async -> Result<Transcript, Refusal> {
         let samples: [Float]
         do {
             samples = try await Sound.samples(of: ask.file, stopped: gone)

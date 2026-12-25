@@ -26,6 +26,7 @@ enum SelfTest {
         case "speech": return await SpeechSelfTest.run()
         case "engines": return await EngineSelfTest.run()
         case "serve": return await ServeSelfTest.run()
+        case "crowd": return await ServeSelfTest.crowded()
         case "cleanup": return await CleanupSelfTest.run()
         case "edit": return await EditSelfTest.run()
         default:

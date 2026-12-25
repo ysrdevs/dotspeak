@@ -37,6 +37,7 @@ enum CoreSelfTest {
         await fixing()
         await editing()
         await running()
+        await loading()
         about()
         history()
         recordings()
@@ -676,6 +677,85 @@ enum CoreSelfTest {
                 running.add([Float](repeating: loud ? 0.2 : 0, count: 800), level: loud ? 0.6 : 0)
             }
         }
+    }
+
+    /// A model that writes only which copy it is, and says when it was asked.
+    private final class Copy: Scribe {
+        let name: String
+        var asked = 0
+        let longest = 16000
+        let timesWords = false
+        init(_ name: String) { self.name = name }
+        func write(_ samples: [Float], language: String?, tidy: Bool) throws -> String {
+            asked += 1
+            return name
+        }
+        func hear(_ sound: ArraySlice<Float>, language: String?, tidy: Bool, timed: Bool) throws -> Heard { Heard(text: name) }
+    }
+
+    /// Parakeet has a copy for the processor and a quick one that can be long in coming.
+    private static func loading() async {
+        struct Broken: Error {}
+        /// `late` is how long the quick copy takes. Nil: it cannot be loaded.
+        func scribes(late: Double?, slow: Copy? = Copy("slow")) -> Scribes {
+            Scribes(maker: { engine, fast in
+                guard engine == .parakeet else { return Copy(engine.rawValue) }
+                if fast {
+                    guard let late else { throw Broken() }
+                    Thread.sleep(forTimeInterval: late)
+                    return Copy("quick")
+                }
+                guard let slow else { throw Broken() }
+                return slow
+            })
+        }
+        @Sendable func write(_ scribes: Scribes, _ engine: Engine = .parakeet) async -> String? {
+            await withCheckedContinuation { done in scribes.write([0], with: engine, language: nil, tidy: false) { done.resume(returning: $0) } }
+        }
+
+        let unused = Copy("slow")
+        let quick = scribes(late: 0, slow: unused)
+        async let one = write(quick)
+        async let other = write(quick)
+        let both = await [one, other]
+        let held = await quick.scribe(for: .parakeet)
+        await wait(0.1)
+        let still = await quick.scribe(for: .parakeet)
+        check(both == ["quick", "quick"] && held === still && unused.asked == 0, "loading: a quick copy that is there at once writes the first dictation, for two who ask together, and the other is never used")
+
+        let late = Scribes.patience + 0.5
+        var all = scribes(late: late)
+        let began = Date()
+        let first = await write(all)
+        let took = Date().timeIntervalSince(began)
+        check(first == "slow" && took < late, "loading: one that is not is waited for no longer than half a second")
+        await wait(late)
+        let second = await write(all)
+        check(second == "quick", "loading: and it takes over when it is ready")
+
+        all = scribes(late: nil)
+        let alone = await write(all)
+        await wait(0.1)
+        let kept = await write(all)
+        check(alone == "slow" && kept == "slow", "loading: a quick copy that cannot be loaded is done without")
+        all = scribes(late: 0, slow: nil)
+        let only = await write(all)
+        check(only == "quick", "loading: and so is one for the processor")
+        all = Scribes(maker: { _, _ in throw Broken() })
+        let none = await write(all)
+        check(none == nil && all.loaded == nil, "loading: with neither there is no model, and whoever asked is told")
+
+        all = scribes(late: late)
+        _ = await write(all)
+        all.forget()
+        await wait(late)
+        check(all.loaded == nil, "loading: let go while the quick copy is on its way, the model does not come back")
+        all = scribes(late: late)
+        _ = await write(all)
+        let changed = await write(all, .nano)
+        await wait(late)
+        let after = await write(all, .nano)
+        check(changed == "nano" && after == "nano" && all.loaded == .nano, "loading: nor does it take the place of another model chosen meanwhile")
     }
 
     private static func running() async {

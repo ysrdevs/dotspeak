@@ -93,8 +93,6 @@ enum Desk {
         return facts
     }
 
-    private static let left = Refusal(status: 499, code: "stopped", message: "Whoever asked went away.")
-
     static func write(_ ask: Ask, gone: @escaping @Sendable () -> Bool, progress: (@Sendable (Double) -> Void)? = nil) async -> Result<Transcript, Refusal> {
         let picked = await MainActor.run { engine(for: ask.model) }
         guard case .success(let engine) = picked else {
@@ -110,40 +108,53 @@ enum Desk {
         guard FileManager.default.fileExists(atPath: ask.file.path, isDirectory: &isFolder), !isFolder.boolValue else {
             return .failure(Refusal(status: 400, code: "no_file", message: "There is no file at \(ask.file.path)."))
         }
-        let samples: [Float]
+        guard !ask.byHand else { return await written(ask, with: engine, language: language, gone: gone, progress: progress) }
         do {
-            if ask.byHand {
-                samples = try await Sound.samples(of: ask.file, stopped: gone)
-            } else {
-                samples = try await Sound.turns.take(stopped: gone) { try await Sound.samples(of: ask.file, stopped: gone) }
-            }
-        } catch TranscriptProblem.stopped {
-            return .failure(left)
-        } catch Sound.Problem.tooLong {
-            return .failure(Refusal(status: 413, code: "too_long", message: "The recording is longer than four hours. Send it in parts."))
-        } catch Sound.Problem.silent {
-            return .failure(Refusal(status: 400, code: "no_sound", message: "The file has no sound in it."))
+            return try await Sound.turns.take(stopped: gone) { await written(ask, with: engine, language: language, gone: gone, progress: progress) }
         } catch {
-            return .failure(Refusal(status: 400, code: "unreadable",
-                                    message: "Dotspeak could not read sound from this file. It reads what macOS reads: m4a, mp3, wav, aiff, caf, flac, mp4 and mov."))
+            return .failure(refusal(for: error))
+        }
+    }
+
+    private static func written(_ ask: Ask, with engine: Engine, language: String?, gone: @escaping @Sendable () -> Bool, progress: (@Sendable (Double) -> Void)?) async -> Result<Transcript, Refusal> {
+        let tape: Tape
+        do {
+            tape = try await Sound.open(ask.file, stopped: gone)
+        } catch {
+            return .failure(refusal(for: error))
         }
         await MainActor.run { Rest.hold() }
         do {
-            let transcript = try await Transcriber.write(samples, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, inTurn: !ask.byHand, stopped: gone, progress: progress)
+            let transcript = try await Transcriber.write(tape, with: engine, language: language, tidy: !ask.verbatim, timed: ask.words, inTurn: !ask.byHand, stopped: gone, progress: progress)
             await MainActor.run {
                 Rest.release()
                 LocalServer.shared.restLater()
             }
             return .success(transcript)
-        } catch TranscriptProblem.stopped {
+        } catch TranscriptProblem.noModel {
+            await MainActor.run { Rest.release() }
+            return .failure(Refusal(status: 503, code: "model_failed", message: "\(engine.title) could not be loaded."))
+        } catch {
+            // Stopped, or the file broke off on the way.
             await MainActor.run {
                 Rest.release()
                 LocalServer.shared.restLater()
             }
-            return .failure(left)
-        } catch {
-            await MainActor.run { Rest.release() }
-            return .failure(Refusal(status: 503, code: "model_failed", message: "\(engine.title) could not be loaded."))
+            return .failure(refusal(for: error))
+        }
+    }
+
+    private static func refusal(for error: Error) -> Refusal {
+        switch error {
+        case TranscriptProblem.stopped:
+            return Refusal(status: 499, code: "stopped", message: "Whoever asked went away.")
+        case Sound.Problem.tooLong:
+            return Refusal(status: 413, code: "too_long", message: "The recording is longer than four hours. Send it in parts.")
+        case Sound.Problem.silent:
+            return Refusal(status: 400, code: "no_sound", message: "The file has no sound in it.")
+        default:
+            return Refusal(status: 400, code: "unreadable",
+                           message: "Dotspeak could not read sound from this file. It reads what macOS reads: m4a, mp3, wav, aiff, caf, flac, mp4 and mov.")
         }
     }
 

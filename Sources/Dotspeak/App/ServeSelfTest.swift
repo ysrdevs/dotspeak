@@ -126,6 +126,7 @@ enum ServeSelfTest {
             return 1
         }
         parts()
+        await stretches()
         await router()
         await stopping()
         await crowd()
@@ -222,6 +223,177 @@ enum ServeSelfTest {
         check(handed[.address] == "http://127.0.0.1:5000" && handed[.token] == "dsk_x" && handed[.claude] == "claude mcp add --transport http dotspeak http://127.0.0.1:5000/mcp --header \"Authorization: Bearer dsk_x\"", "serve: the address, the token and the command for an agent can be copied")
         check((try? JSONSerialization.jsonObject(with: Data((handed[.mcp] ?? "").utf8))) != nil && handed[.curl]?.contains("-F file=@recording.m4a") == true, "serve: and settings for an MCP client that are good JSON")
         check(Mcp.length(12.4) == "12 s" && Mcp.length(185) == "3 min 5 s" && Mcp.length(3725) == "1 h 2 min", "serve: a length is said in hours, minutes and seconds")
+    }
+
+    // MARK: - A recording read a stretch at a time
+
+    /// Sound handed out in pieces, and how much of it was asked for so far.
+    private final class Reel: @unchecked Sendable {
+        private let sound: [Float]
+        private let piece: Int
+        /// Where the sound breaks off, if it does.
+        private let breaks: Int?
+        private(set) var given = 0
+        var onAsk: () -> Void = {}
+
+        init(_ sound: [Float], piece: Int, breaks: Int? = nil) { (self.sound, self.piece, self.breaks) = (sound, piece, breaks) }
+
+        func tape(expected: Int?) -> Tape {
+            Tape(expected: expected) { [self] in
+                onAsk()
+                if let breaks, given >= breaks { throw Sound.Problem.unreadable }
+                guard given < sound.count else { return nil }
+                let end = min(given + piece, sound.count)
+                defer { given = end }
+                return Array(sound[given..<end])
+            }
+        }
+    }
+
+    /// A long recording is never in memory as a whole. It must be cut where the whole would be.
+    private static func stretches() async {
+        let longest = 48000
+        let lengths = [0, 1, longest - 1, longest, longest + 1, 2 * longest - 1, 2 * longest, 2 * longest + 1, 3 * longest, 5 * longest + 12345, 11 * longest]
+        var state: UInt64 = 7
+        func chance() -> Float {
+            state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Float(state >> 40) / Float(1 << 24)
+        }
+        var talk: [Float] = []
+        while talk.count < 11 * longest {
+            for i in 0..<Int(4000 + chance() * 26000) { talk.append((0.1 + 0.2 * chance()) * sin(Float(i) * 0.3)) }
+            talk += [Float](repeating: 0, count: Int(chance() * 6000))
+        }
+        let sounds: [(name: String, sound: [Float])] = [
+            ("speech with pauses", talk),
+            ("silence", [Float](repeating: 0, count: 11 * longest)),
+            ("a tone without a pause", (0..<11 * longest).map { 0.3 * sin(Float($0) * 0.3) }),
+            ("noise without a pause", (0..<11 * longest).map { _ in chance() - 0.5 }),
+        ]
+        for (name, sound) in sounds {
+            var same = true, held = 0
+            for length in lengths {
+                let whole = Array(sound[..<length])
+                let parts = Cuts.parts(whole, longest: longest)
+                for piece in [997, 8192, longest, 3 * longest + 5, 11 * longest] {
+                    let reel = Reel(whole, piece: piece)
+                    let stretches = Stretches(reel.tape(expected: nil), longest: longest)
+                    var cut: [Cuts.Part] = [], given: [Float] = []
+                    while let (sound, part) = try? stretches.next() {
+                        if piece == 997 { held = max(held, reel.given - given.count) }
+                        cut.append(part)
+                        given += sound
+                    }
+                    if cut.map(\.range) != parts.map(\.range) || cut.map(\.afterPause) != parts.map(\.afterPause) || given != whole { same = false }
+                }
+            }
+            check(same, "recordings: \(name), read a piece at a time, is cut where the whole would be, at \(lengths.count) lengths")
+            check(held > 0 && held <= longest + 997, "recordings: and no more of it is read ahead than one stretch")
+        }
+
+        let reel = Reel(talk, piece: 1000, breaks: 200_000)
+        let broken = Stretches(reel.tape(expected: talk.count), longest: longest)
+        var whole = 0, problem: Error?
+        do { while try broken.next() != nil { whole += 1 } } catch { problem = error }
+        check(whole >= 3 && problem as? Sound.Problem == .unreadable, "recordings: a file that breaks off is unreadable, however much of it was read")
+        // The Mac's own recognition is no model that writes recordings: it stands for one that cannot be loaded.
+        func failing(_ tape: Tape) async -> Error? {
+            do { _ = try await Transcriber.write(tape, with: .mac, language: nil, tidy: true, timed: false) } catch { return error }
+            return nil
+        }
+        let torn = await failing(Reel(talk, piece: 8192, breaks: 200_000).tape(expected: nil))
+        let sound = await failing(Reel(talk, piece: 8192).tape(expected: nil))
+        check(torn as? Sound.Problem == .unreadable && sound as? TranscriptProblem == .noModel, "recordings: what is wrong with the file is said before what is wrong with the model")
+
+        let scratch = App.home.appendingPathComponent("stretch-check", isDirectory: true)
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let quiet = scratch.appendingPathComponent("nothing.wav"), junk = scratch.appendingPathComponent("junk.wav"), good = scratch.appendingPathComponent("good.wav")
+        try? wav([]).write(to: quiet)
+        try? Data("this is not sound".utf8).write(to: junk)
+        try? wav(talk).write(to: good)
+        func opening(_ url: URL) async -> Error? {
+            do { _ = try await Sound.open(url) } catch { return error }
+            return nil
+        }
+        let empty = await opening(quiet), unread = await opening(junk)
+        check(empty is Sound.Problem && unread as? Sound.Problem == .unreadable, "recordings: a file with no sound in it, or that is none, is turned down before any model is asked")
+        let tape = try? await Sound.open(good)
+        let read = (try? await Sound.samples(of: good)) ?? []
+        check(tape?.expected == talk.count && read.count == talk.count && zip(read, talk).allSatisfy { abs($0 - $1) < 0.001 }, "recordings: a file says how long it is before it is read, and is read whole")
+    }
+
+    /// With a model: read a piece at a time, from a file whose length is right, wrong or not known, a
+    /// recording is written as it is when all of it is in memory.
+    private static func streamed(_ long: [Float], with engine: Engine, scribe: Scribe) async {
+        final class Seen: @unchecked Sendable {
+            private let lock = NSLock()
+            private var all: [Double] = []
+            func add(_ share: Double) { lock.withLock { all.append(share) } }
+            var shares: [Double] { lock.withLock { all } }
+        }
+        let timed = engine.timesWords, name = engine.apiName
+        let parts = Cuts.parts(long, longest: scribe.longest)
+        let heard = parts.map { (try? scribe.hear(long[$0.range], language: "en", tidy: true, timed: timed)) ?? Heard(text: "") }
+        let expected = Transcriber.join(heard, parts, duration: Double(long.count) / 16000, engine: engine, language: "en", timed: timed)
+        var same = true, steady = true
+        for length in [long.count, nil, long.count / 7, long.count * 9] {
+            let reel = Reel(long, piece: 8192), seen = Seen()
+            let got = try? await Transcriber.write(reel.tape(expected: length), with: engine, language: "en", tidy: true, timed: timed, progress: { seen.add($0) })
+            if got?.text != expected.text || got?.words != expected.words || got?.passages != expected.passages || got?.duration != expected.duration { same = false }
+            let shares = seen.shares
+            if shares.first != 0 || shares.last != 1 || zip(shares, shares.dropFirst()).contains(where: { $1 <= $0 }) { steady = false }
+        }
+        check(same && !expected.text.isEmpty, "\(name): a recording read as it is written has the same text, words, sentences and length as one in memory")
+        check(steady, "\(name): and it is told how far it is from 0 to 1, never back, when the file's own length is wrong or missing too")
+        // As many as it hears at once, the next one, and the one being read. What was read and is not yet told
+        // as written is all that can be in memory.
+        let most = (scribe.atOnce + 2) * scribe.longest
+        var longer = long
+        while longer.count < most * 2 { longer += long }
+        let reel = Reel(longer, piece: 8192), seen = Seen(), total = Double(longer.count)
+        var ahead = 0
+        reel.onAsk = { ahead = max(ahead, reel.given - Int((seen.shares.last ?? 0) * total)) }
+        _ = try? await Transcriber.write(reel.tape(expected: longer.count), with: engine, language: "en", tidy: true, timed: false, progress: { seen.add($0) })
+        check(ahead > 0 && ahead <= most, "\(name): of which no more is in memory than the stretches in hand (\(ahead / 16000) s of \(longer.count / 16000) s)")
+
+        let torn = Reel(long, piece: 8192, breaks: long.count * 3 / 4)
+        var problem: Error?
+        do { _ = try await Transcriber.write(torn.tape(expected: long.count), with: engine, language: "en", tidy: true, timed: timed) } catch { problem = error }
+        check(problem as? Sound.Problem == .unreadable, "\(name): a file that breaks off is unreadable, not half a text")
+        let halted = Reel(long, piece: 8192)
+        problem = nil
+        do { _ = try await Transcriber.write(halted.tape(expected: long.count), with: engine, language: "en", tidy: true, timed: timed, stopped: { halted.given > long.count / 3 }) } catch { problem = error }
+        check(problem as? TranscriptProblem == .stopped && halted.given <= long.count / 3 + scribe.longest + 8192, "\(name): and one that is stopped is read no further")
+    }
+
+    /// With a model: more recordings at once than this Mac has cores, each read while it is written, and every
+    /// third of them left in the middle. Reading and writing both take turns, and neither may wait for the other.
+    private static func jammed(_ file: URL, with engine: Engine) async {
+        let name = engine.apiName, many = ProcessInfo.processInfo.activeProcessorCount + 8
+        let over = Tally()
+        // Held up, nothing in the process would end it.
+        Thread.detachNewThread {
+            for _ in 0..<1800 where over.count == 0 { Thread.sleep(forTimeInterval: 0.1) }
+            guard over.count == 0 else { return }
+            print("FAILED \(name): many recordings at once hold each other up for good")
+            exit(1)
+        }
+        let ask = Ask(file: file, model: name, language: "en", words: engine.timesWords)
+        guard case .success(let alone) = await Desk.write(ask, gone: { false }) else { return check(false, "\(name): one recording is written") }
+        let same = Tally(), left = Tally(), other = Tally()
+        await withTaskGroup(of: Void.self) { group in
+            for index in 0..<many {
+                group.addTask {
+                    let until = Date().addingTimeInterval(Double(index) * 0.03)
+                    let result = await Desk.write(ask, gone: { index % 3 == 0 && Date() > until })
+                    if case .success(let one) = result, one.text == alone.text, one.words == alone.words, one.passages == alone.passages { same.add(1) }
+                    else if index % 3 == 0, case .failure(let why) = result, why.code == "stopped" { left.add(1) } else { other.add(1) }
+                }
+            }
+        }
+        over.add(1)
+        check(other.count == 0 && left.count > 0 && same.count + left.count == many, "\(name): of \(many) recordings at once, those that stay are all written as one alone (\(same.count)), and \(left.count) leave")
     }
 
     // MARK: - Who is let in
@@ -338,11 +510,11 @@ enum ServeSelfTest {
         store.clear()
         store.take([long], borrowed: true)
         try? await Task.sleep(nanoseconds: 100_000_000)
-        check(store.work == Recordings.Work(name: "long.wav"), "stopping: a dropped file is being read")
+        check(store.work?.name == "long.wav", "stopping: a dropped file is being read")
         store.stop()
         store.take([next])
         for _ in 0..<400 where store.work?.name == "long.wav" { try? await Task.sleep(nanoseconds: 5_000_000) }
-        check(store.work == Recordings.Work(name: "next.wav") && store.problem == nil && store.entries.isEmpty, "stopping: stopped, nothing is said to be wrong with it, and the file handed over since is begun")
+        check(store.work?.name == "next.wav" && store.problem == nil && store.entries.isEmpty, "stopping: stopped, nothing is said to be wrong with it, and the file handed over since is begun")
         check(!FileManager.default.fileExists(atPath: dropped.path), "stopping: a file that was made for the drop is deleted")
         store.stop()
         for _ in 0..<400 where store.work != nil { try? await Task.sleep(nanoseconds: 5_000_000) }
@@ -447,6 +619,17 @@ enum ServeSelfTest {
         let cores = ProcessInfo.processInfo.activeProcessorCount
         let few = await whole(of: cores * 2) { try await Sound.samples(of: minute) }
         check(few, "crowd: twice as many files as this Mac has cores are read at once")
+        let pieces = Tally()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<cores * 2 {
+                group.addTask {
+                    guard let tape = try? await Sound.open(minute) else { return }
+                    // There is no model here: it is read to its end, and only then turned down.
+                    do { _ = try await Transcriber.write(tape, with: .mac, language: nil, tidy: true, timed: false) } catch TranscriptProblem.noModel { pieces.add(1) } catch {}
+                }
+            }
+        }
+        check(pieces.count == cores * 2, "crowd: and so they are when they are read as they are written")
         // On other threads five times as many are, which is all that macOS gives for work that waits.
         let many = cores * 6
         let all = await whole(of: many) { try await Sound.turns.take(stopped: { false }) { try await Sound.samples(of: minute) } }
@@ -690,6 +873,8 @@ enum ServeSelfTest {
                             name, Double(long.count) / Double(rate), parts.count, slow, fast, scribe.atOnce, dictation))
                 check(whole?.text == expected && !expected.isEmpty, "\(name): several stretches at a time give the same text as one after another")
                 check(EngineSelfTest.kept(EngineSelfTest.short, in: dictated ?? "") >= 0.9, "\(name): and a dictation in the middle of a recording is written down")
+                await streamed(long, with: engine, scribe: scribe)
+                await jammed(onDisk, with: engine)
                 break
             }
         }

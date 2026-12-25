@@ -65,72 +65,115 @@ enum Transcriber {
     /// A stretch quieter than this has nobody speaking in it, and a model handed one makes words up.
     static let silence: Float = 1e-4
 
-    /// `progress` is told how much of the recording has been written, from 0 to 1, as it goes. `inTurn` is for
-    /// recordings that can come by the dozen: their stretches take turns at the model with one another's.
+    /// Sound that is all in memory already.
     static func write(_ samples: [Float], with engine: Engine, language: String?, tidy: Bool, timed: Bool, inTurn: Bool = false,
                       stopped: @escaping @Sendable () -> Bool = { false },
                       progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
-        let duration = Double(samples.count) / Double(rate)
-        guard let scribe = await Scribes.shared.scribe(for: engine) else { throw TranscriptProblem.noModel }
-        let facts = (longest: scribe.longest, timesWords: scribe.timesWords, atOnce: scribe.atOnce)
-        let parts = Cuts.parts(samples, longest: facts.longest, rate: rate)
-        var heard = [Heard?](repeating: nil, count: parts.count)
-        // The stretches with nobody speaking in them need no model.
-        var wanted: [Int] = []
-        for (index, part) in parts.enumerated() {
-            var power: Float = 0
-            for sample in samples[part.range] { power += sample * sample }
-            if part.range.isEmpty || (power / Float(part.range.count)).squareRoot() < silence { heard[index] = Heard(text: "") } else { wanted.append(index) }
+        try await write(Tape(samples), with: engine, language: language, tidy: tidy, timed: timed, inTurn: inTurn, stopped: stopped, progress: progress)
+    }
+
+    /// The sound is read as it is written: no more of it is in memory than the stretches the model is hearing
+    /// and the one that comes next. `progress` is told how much of the recording has been written, from 0 to
+    /// 1, as it goes. What is wrong with the file is thrown as the tape throws it, before what is wrong with
+    /// the model. `inTurn` is for recordings that can come by the dozen: their stretches take turns at the
+    /// model with one another's.
+    static func write(_ tape: Tape, with engine: Engine, language: String?, tidy: Bool, timed: Bool, inTurn: Bool = false,
+                      stopped: @escaping @Sendable () -> Bool = { false },
+                      progress: (@Sendable (Double) -> Void)? = nil) async throws -> Transcript {
+        guard let scribe = await Scribes.shared.scribe(for: engine) else {
+            try await Sound.aside { while try tape.next() != nil {} }
+            throw TranscriptProblem.noModel
         }
-        progress?(0)
-        var written = 0
-        func wrote() {
-            written += 1
-            progress?(Double(written) / Double(max(wanted.count, 1)))
+        let facts = (longest: scribe.longest, timesWords: scribe.timesWords, atOnce: scribe.atOnce)
+        let stretches = Stretches(tape, longest: facts.longest)
+        let ears = Ears(scribe)
+        let share = Share(of: tape.expected, tell: progress)
+        var parts: [Cuts.Part] = []
+        var heard: [Heard?] = []
+        var failed = false
+
+        try await withThrowingTaskGroup(of: (Int, Heard?).self) { group in
+            var busy = 0
+            func take(_ index: Int, _ one: Heard?) {
+                busy -= 1
+                heard[index] = one
+                if one == nil { failed = true }
+            }
+            // The next stretch is read while the model is busy with those before it.
+            while let (sound, part) = try await Sound.aside({ try stretches.next() }) {
+                let index = parts.count
+                parts.append(part)
+                heard.append(nil)
+                share.read(sound.count)
+                // A stretch with nobody speaking in it needs no model.
+                var power: Float = 0
+                for sample in sound { power += sample * sample }
+                if sound.isEmpty || (power / Float(sound.count)).squareRoot() < silence {
+                    heard[index] = Heard(text: "")
+                    share.wrote(sound.count)
+                    continue
+                }
+                if busy >= max(facts.atOnce, 1), let (done, one) = try await group.next() { take(done, one) }
+                // The model failed: only whether the file is whole is still wanted.
+                if failed { continue }
+                // Several stretches at a time, each on a thread of its own. A new one is begun only when no
+                // dictation is waiting to be written: the model is the same one, and a dictation comes first.
+                await Scribes.shared.turn()
+                if stopped() { throw TranscriptProblem.stopped }
+                busy += 1
+                group.addTask {
+                    // A model that hears one at a time is asked through the queue, and never hears a dictation meanwhile.
+                    func hear() async -> Heard? {
+                        facts.atOnce > 1 ? await ears.hear(sound[...], language: language, tidy: tidy, timed: timed)
+                            : await Scribes.shared.hear(sound, with: engine, language: language, tidy: tidy, timed: timed)
+                    }
+                    let one = inTurn ? try? await Ears.turns.take(stopped: stopped, hear) : await hear()
+                    if one != nil { share.wrote(sound.count) }
+                    return (index, one)
+                }
+            }
+            share.readAll()
+            for try await (index, one) in group { take(index, one) }
+        }
+        if stopped() { throw TranscriptProblem.stopped }
+        if failed { throw TranscriptProblem.noModel }
+        let duration = Double(parts.last?.range.upperBound ?? 0) / Double(rate)
+        return join(heard.map { $0 ?? Heard(text: "") }, parts, duration: duration, engine: engine, language: language, timed: timed && facts.timesWords)
+    }
+
+    /// How much of a recording is written, told from whichever thread wrote the last of it. How long the
+    /// recording is only the file says until it has all been read, and a file can say nothing, or be wrong:
+    /// what is told never goes back, and is 1 only when all is written.
+    private final class Share: @unchecked Sendable {
+        private let lock = NSLock()
+        private let tell: (@Sendable (Double) -> Void)?
+        private let expected: Int?
+        private var reached = 0
+        private var written = 0
+        private var whole = false
+        private var last = 0.0
+
+        init(of expected: Int?, tell: (@Sendable (Double) -> Void)?) {
+            self.expected = expected
+            self.tell = tell
+            tell?(0)
         }
 
-        if facts.atOnce <= 1 {
-            for index in wanted {
-                if stopped() { throw TranscriptProblem.stopped }
-                guard let one = await Scribes.shared.hear(Array(samples[parts[index].range]), with: engine, language: language, tidy: tidy, timed: timed) else {
-                    throw TranscriptProblem.noModel
-                }
-                heard[index] = one
-                wrote()
+        func read(_ count: Int) { lock.withLock { reached += count } }
+        func readAll() { lock.withLock { whole = true; say() } }
+        func wrote(_ count: Int) { lock.withLock { written += count; say() } }
+
+        private func say() {
+            var now = 0.0
+            if whole {
+                now = Double(written) / Double(max(reached, 1))
+            } else if let expected {
+                now = min(Double(written) / Double(max(expected, reached)), 0.99)
             }
-        } else {
-            // Several stretches at a time, each on a thread of its own. A new one is begun only when no
-            // dictation is waiting to be written: the model is the same one, and a dictation comes first.
-            let ears = Ears(scribe)
-            var failed = false
-            var next = 0
-            await withTaskGroup(of: (Int, Heard?).self) { group in
-                func begin() {
-                    guard next < wanted.count, !failed, !stopped() else { return }
-                    let index = wanted[next]
-                    next += 1
-                    let sound = samples[parts[index].range]
-                    group.addTask {
-                        guard inTurn else { return (index, await ears.hear(sound, language: language, tidy: tidy, timed: timed)) }
-                        return (index, try? await Ears.turns.take(stopped: stopped) { await ears.hear(sound, language: language, tidy: tidy, timed: timed) })
-                    }
-                }
-                for _ in 0..<facts.atOnce { begin() }
-                for await (index, one) in group {
-                    if let one {
-                        heard[index] = one
-                        wrote()
-                    } else {
-                        failed = true
-                    }
-                    await Scribes.shared.turn()
-                    begin()
-                }
-            }
-            if stopped() { throw TranscriptProblem.stopped }
-            if failed || heard.contains(where: { $0 == nil }) { throw TranscriptProblem.noModel }
+            guard now > last else { return }
+            last = now
+            tell?(now)
         }
-        return join(heard.map { $0 ?? Heard(text: "") }, parts, duration: duration, engine: engine, language: language, timed: timed && facts.timesWords)
     }
 
     /// A model that hears several stretches at once, each on a thread that may wait while it works.
@@ -424,6 +467,73 @@ final class Turns: @unchecked Sendable {
     }
 }
 
+/// Sound that is read a piece at a time, as it is wanted: one channel at 16 kHz.
+struct Tape {
+    /// How many samples there will be, as far as that is known before they are read. It can be wrong.
+    var expected: Int?
+    /// The next piece, of any length, and nil after the last. Throws when the sound breaks off or is stopped.
+    var next: () throws -> [Float]?
+
+    init(expected: Int?, next: @escaping () throws -> [Float]?) {
+        self.expected = expected
+        self.next = next
+    }
+
+    init(_ samples: [Float]) {
+        var rest: [Float]? = samples
+        self.init(expected: samples.count) {
+            defer { rest = nil }
+            return rest
+        }
+    }
+}
+
+/// Sound cut into stretches while it is still being read, at the places where the whole of it would be cut.
+final class Stretches {
+    private let tape: Tape
+    private let longest: Int
+    private var sound: [Float] = []
+    /// Where `sound` begins in the whole.
+    private var start = 0
+    private var afterPause = true
+    private var ended = false
+    /// Stretches of `sound` that are cut and not handed out yet.
+    private var cut: ArraySlice<Cuts.Part> = []
+
+    init(_ tape: Tape, longest: Int) {
+        self.tape = tape
+        self.longest = longest
+    }
+
+    /// The next stretch and its place in the whole. Nil after the last.
+    func next() throws -> (sound: [Float], part: Cuts.Part)? {
+        if cut.isEmpty {
+            guard !ended else { return nil }
+            while sound.count <= longest {
+                guard let piece = try tape.next() else {
+                    ended = true
+                    break
+                }
+                sound += piece
+            }
+            // Where a stretch ends depends on nothing that comes after it. So every cut there is now stays,
+            // and only what follows the last one can still grow.
+            var parts = Cuts.parts(sound, longest: longest)
+            parts[0].afterPause = afterPause
+            if !ended { afterPause = parts.removeLast().afterPause }
+            cut = parts[...]
+        }
+        let part = cut.removeFirst()
+        let piece = Array(sound[part.range])
+        let place = (start + part.range.lowerBound)..<(start + part.range.upperBound)
+        if cut.isEmpty {
+            sound.removeFirst(part.range.upperBound)
+            start = place.upperBound
+        }
+        return (piece, Cuts.Part(range: place, afterPause: part.afterPause))
+    }
+}
+
 /// A sound file, or the sound of a film, as one channel of plain numbers at 16 kHz: what the models take.
 enum Sound {
     enum Problem: Error, Equatable {
@@ -435,11 +545,13 @@ enum Sound {
         case tooLong
     }
 
-    /// Four hours: about a gigabyte of memory while it is written down.
+    /// Four hours.
     static let longest = 4.0 * 3600
 
-    /// Files that other programs send are read a few at a time.
-    static let turns = Turns(4)
+    /// Of the files that other programs send, a few are open at a time, each until it is written: that bounds
+    /// what is in memory of them. A few more than there are stretches written at once, so that short ones keep
+    /// the model busy too. Whoever has a turn here may wait for one at the model, and never the other way round.
+    static let turns = Turns(Nano.streams * 2 + 4)
 
     private static let threads = DispatchQueue(label: "com.ysr.dotspeak.reading", qos: .userInitiated, attributes: .concurrent, autoreleaseFrequency: .workItem)
 
@@ -451,14 +563,27 @@ enum Sound {
         }
     }
 
+    /// The whole of a file at once.
     static func samples(of url: URL, stopped: @escaping () -> Bool = { false }) async throws -> [Float] {
-        let asset = AVURLAsset(url: url)
-        guard let track = try? await asset.loadTracks(withMediaType: .audio).first else { throw Problem.unreadable }
-        if let length = try? await asset.load(.duration).seconds, length.isFinite, length > longest { throw Problem.tooLong }
-        return try await aside { try read(asset, track, stopped: stopped) }
+        let tape = try await open(url, stopped: stopped)
+        return try await aside {
+            var samples: [Float] = []
+            while let piece = try tape.next() { samples += piece }
+            return samples
+        }
     }
 
-    private static func read(_ asset: AVAsset, _ track: AVAssetTrack, stopped: () -> Bool) throws -> [Float] {
+    /// A file ready to be read. What is no sound file, has no sound in it or says that it is too long is
+    /// found out here. One that breaks off, or is longer than it says, only when that place is reached.
+    static func open(_ url: URL, stopped: @escaping () -> Bool = { false }) async throws -> Tape {
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first else { throw Problem.unreadable }
+        let length = (try? await asset.load(.duration).seconds).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        if let length, length > longest { throw Problem.tooLong }
+        return try await aside { try start(asset, track, expected: length.map { Int($0 * Double(Transcriber.rate)) }, stopped: stopped) }
+    }
+
+    private static func start(_ asset: AVAsset, _ track: AVAssetTrack, expected: Int?, stopped: @escaping () -> Bool) throws -> Tape {
         guard let reader = try? AVAssetReader(asset: asset) else { throw Problem.unreadable }
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -473,30 +598,43 @@ enum Sound {
         guard reader.canAdd(output) else { throw Problem.unreadable }
         reader.add(output)
         guard reader.startReading() else { throw Problem.unreadable }
-        var samples: [Float] = []
         let most = Int(longest) * Transcriber.rate
-        while !stopped(), let buffer = output.copyNextSampleBuffer() {
-            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
-            let length = CMBlockBufferGetDataLength(block)
-            guard length >= MemoryLayout<Float>.size else { continue }
-            let count = length / MemoryLayout<Float>.size
-            let before = samples.count
-            samples.append(contentsOf: repeatElement(0, count: count))
-            let status = samples.withUnsafeMutableBytes { bytes in
-                CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size, destination: bytes.baseAddress! + before * MemoryLayout<Float>.size)
+        var count = 0
+        func next() throws -> [Float]? {
+            while !stopped(), let buffer = autoreleasepool(invoking: { output.copyNextSampleBuffer() }) {
+                guard let piece = numbers(buffer) else { continue }
+                count += piece.count
+                if count > most {
+                    reader.cancelReading()
+                    throw Problem.tooLong
+                }
+                return piece
             }
-            if status != kCMBlockBufferNoErr { samples.removeLast(count) }
-            if samples.count > most {
+            if stopped() {
                 reader.cancelReading()
-                throw Problem.tooLong
+                throw TranscriptProblem.stopped
             }
+            guard reader.status == .completed else { throw Problem.unreadable }
+            return nil
         }
-        if stopped() {
-            reader.cancelReading()
-            throw TranscriptProblem.stopped
+        var first = try next()
+        guard first != nil else { throw Problem.silent }
+        return Tape(expected: expected) {
+            guard let piece = first else { return try next() }
+            first = nil
+            return piece
         }
-        guard reader.status == .completed else { throw Problem.unreadable }
-        guard !samples.isEmpty else { throw Problem.silent }
-        return samples
+    }
+
+    private static func numbers(_ buffer: CMSampleBuffer) -> [Float]? {
+        guard let block = CMSampleBufferGetDataBuffer(buffer) else { return nil }
+        let count = CMBlockBufferGetDataLength(block) / MemoryLayout<Float>.size
+        guard count > 0 else { return nil }
+        var status = kCMBlockBufferNoErr
+        let numbers = [Float](unsafeUninitializedCapacity: count) { to, filled in
+            status = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: count * MemoryLayout<Float>.size, destination: to.baseAddress!)
+            filled = status == kCMBlockBufferNoErr ? count : 0
+        }
+        return status == kCMBlockBufferNoErr ? numbers : nil
     }
 }

@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import Caught
+import CryptoKit
 
 /// Checks of everything but the updates: the rules, the key, a whole made-up dictation, the clipboard, the
 /// history and the window's pages. Nothing here opens the microphone, watches a key, presses one, touches the
@@ -33,6 +34,7 @@ enum CoreSelfTest {
         }
         await clipboard()
         await resting()
+        checksums()
         await dictation()
         await fixing()
         await editing()
@@ -111,6 +113,67 @@ enum CoreSelfTest {
         check(Cuts.parts([Float](repeating: 0, count: 1000), longest: 240_000).count == 1, "engines: and short sound not at all")
         let whole = [Cuts.Part(range: 0..<1, afterPause: true), Cuts.Part(range: 1..<2, afterPause: true), Cuts.Part(range: 2..<3, afterPause: false), Cuts.Part(range: 3..<4, afterPause: false), Cuts.Part(range: 4..<5, afterPause: true)]
         check(Cuts.join(["We met on Monday.", "The plan is good.", "And the budget.", "I think so, NASA too.", ""], whole) == "We met on Monday. The plan is good and the budget I think so, NASA too.", "engines: parts cut in a pause keep their full stops and capitals, parts cut in a phrase are joined")
+    }
+
+    /// Whether a model's file is the one it should be, whatever state it is in, and what it costs to find out.
+    private static func checksums() {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("dotspeak-check-" + UUID().uuidString, isDirectory: true)
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("weight.bin")
+        func row(_ data: Data) -> ModelFile {
+            ModelFile("weight.bin", Int64(data.count), SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
+        }
+        func matches(_ data: Data, _ file: ModelFile) -> Bool {
+            try? data.write(to: url)
+            return Models.matches(url, file)
+        }
+        // A file is read a megabyte at a time: these end inside a piece, at the end of one, and one byte after.
+        let megabyte = 1 << 20
+        let data = Data((0..<(2 * megabyte + 12345)).map { UInt8(truncatingIfNeeded: $0 &* 31 ^ $0 >> 8) })
+        check([1, megabyte, megabyte + 1, 2 * megabyte, data.count].allSatisfy { matches(data.prefix($0), row(data.prefix($0))) }, "checksum: a file as it should be is taken, whatever its length")
+        let file = row(data)
+        check([0, megabyte, data.count - 1].allSatisfy { at in
+            var changed = data
+            changed[at] ^= 1
+            return !matches(changed, file)
+        }, "checksum: one with a byte changed is not, wherever it is")
+        check([0, 1, megabyte, 2 * megabyte, data.count - 1].allSatisfy { !matches(data.prefix($0), file) } && !matches(data + [0], file), "checksum: nor an empty one, one cut short or one too long")
+        _ = matches(data, file)
+        try? fm.setAttributes([.posixPermissions: 0], ofItemAtPath: url.path)
+        check(!Models.matches(url, file), "checksum: nor one that may not be read")
+        try? fm.removeItem(at: url)
+        check(!Models.matches(url, file) && !Models.matches(folder, file), "checksum: nor one that is not there, nor a folder")
+
+        // A pipe that is open and has nothing more to give yet answers a read with an error.
+        var ends: [Int32] = [0, 0]
+        pipe(&ends)
+        _ = fcntl(ends[0], F_SETFL, O_NONBLOCK)
+        let some = [UInt8](data.prefix(4096))
+        let wrote = write(ends[1], some, some.count)
+        check(wrote == some.count && !Models.matches(URL(fileURLWithPath: "/dev/fd/\(ends[0])"), file), "checksum: nor one that fails part of the way through")
+        ends.forEach { close($0) }
+
+        // Taken away once it is open, a file can still be read to its end.
+        try? data.write(to: url)
+        let open = Darwin.open(url.path, O_RDONLY)
+        try? fm.removeItem(at: url)
+        check(open >= 0 && !fm.fileExists(atPath: url.path) && Models.matches(URL(fileURLWithPath: "/dev/fd/\(open)"), file), "checksum: one deleted while it is read is still read whole")
+        close(open)
+
+        // 300 MB of nothing, which takes no room on the disk. What a read leaves behind stays until the pool
+        // round the whole check is emptied, so it is still there to be counted.
+        let large = ModelFile("weight.bin", 300 << 20, "17a88af83717f68b8bd97873ffcf022c8aed703416fe9b08e0fa9e3287692bf0")
+        fm.createFile(atPath: url.path, contents: nil)
+        truncate(url.path, off_t(large.size))
+        let (right, grew) = autoreleasepool {
+            let before = MemoryTool.footprint()
+            let right = Models.matches(url, large)
+            let after = MemoryTool.footprint()
+            return (right, max(after.now, after.highest > before.highest ? after.highest : 0) - before.now)
+        }
+        check(right && grew < 60, "checksum: a file of 300 MB is checked in a few MB of memory (\(Int(grew.rounded())) MB)")
     }
 
     // MARK: The rules

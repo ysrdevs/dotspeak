@@ -136,6 +136,9 @@ final class Recordings {
         told()
     }
 
+    /// Checks: what stands in for the model, so that a whole recording can be gone through with none.
+    static var pretendedWriter: (@Sendable (URL) async -> Result<Transcript, Refusal>)?
+
     // MARK: Taking a file
 
     /// Whether a file is one to write down, by the end of its name: sound, or a film.
@@ -218,7 +221,8 @@ final class Recordings {
         }
         let url = waiting.removeFirst()
         let name = url.lastPathComponent
-        guard case .success(let engine) = Desk.engine(for: nil) else {
+        let pretended = Self.pretendedWriter
+        guard case .success(let engine) = pretended == nil ? Desk.engine(for: nil) : .success(.nano) else {
             problem = Self.words(for: "no_model", name: name)
             discard(url)
             for url in waiting { discard(url) }
@@ -232,10 +236,15 @@ final class Recordings {
         told()
         let ask = Ask(file: url, model: engine.apiName, language: Self.language(for: engine), verbatim: false, words: engine.timesWords)
         Task {
-            let result = await Desk.write(ask, gone: { raised.isUp }, progress: { share in
-                DispatchQueue.main.async { MainActor.assumeIsolated { Recordings.shared.moved(raised, to: share) } }
-            })
-            self.finished(url, result, raised)
+            let result = if let pretended { await pretended(url) } else {
+                await Desk.write(ask, gone: { raised.isUp }, progress: { share in
+                    DispatchQueue.main.async { MainActor.assumeIsolated { Recordings.shared.moved(raised, to: share) } }
+                })
+            }
+            // Working a long one out against a big dictionary takes a while, and the app goes on meanwhile.
+            let terms = Preferences.shared.terms
+            let made = await Task.detached(priority: .userInitiated) { result.map { Self.recording(from: $0, name: name, date: Date(), terms: terms) } }.value
+            self.finished(url, made, raised)
         }
     }
 
@@ -245,15 +254,16 @@ final class Recordings {
         told()
     }
 
-    private func finished(_ url: URL, _ result: Result<Transcript, Refusal>, _ raised: Flag) {
+    private func finished(_ url: URL, _ result: Result<Recording, Refusal>, _ raised: Flag) {
         guard flag === raised else { return }
         let name = url.lastPathComponent
         flag = nil
         work = nil
         discard(url)
         switch result {
-        case .success(let transcript):
-            let recording = Self.recording(from: transcript, name: name, date: Date(), terms: Preferences.shared.terms)
+        case .success where raised.isUp:
+            break
+        case .success(let recording):
             if recording.words == 0 {
                 problem = "Nobody speaks in \(name)."
             } else {
@@ -286,9 +296,25 @@ final class Recordings {
         let spaced = !Nano.unspaced(transcript.text)
         var text = paragraphs(transcript.passages, spaced: spaced)
         if text.isEmpty { text = transcript.text.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let lines = Subtitles.lines(transcript).map { Passage(start: $0.start, end: $0.end, text: Rules.spell($0.text, terms)) }
-        text = Rules.spell(text, terms)
-        let timed = transcript.words.map { Word(text: Rules.spell($0.text, terms), start: $0.start, end: $0.end) }
+        var lines = Subtitles.lines(transcript)
+        var timed = transcript.words
+        let speller = Rules.Speller.of(terms)
+        if !speller.isEmpty {
+            text = speller.spell(text)
+            for index in lines.indices { lines[index].text = speller.spell(lines[index].text) }
+            // The same words come again and again. Known by their bytes: to Swift an "é" is the same however it
+            // is put together, and to a spelling it is not.
+            var known: [[UInt8]: String] = [:]
+            for index in timed.indices {
+                let word = Array(timed[index].text.utf8)
+                if let spelled = known[word] {
+                    timed[index].text = spelled
+                } else {
+                    timed[index].text = speller.spell(timed[index].text)
+                    known[word] = timed[index].text
+                }
+            }
+        }
         return Recording(date: date, name: name, text: text, seconds: transcript.duration, words: Rules.wordCount(text), model: transcript.engine.title, lines: lines, timed: timed)
     }
 

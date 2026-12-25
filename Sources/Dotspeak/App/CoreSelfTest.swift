@@ -18,6 +18,7 @@ enum CoreSelfTest {
 
     static func run() async -> Int {
         rules()
+        SpellingSelfTest.rules()
         polish()
         keyLogic()
         words()
@@ -40,6 +41,7 @@ enum CoreSelfTest {
         about()
         history()
         recordings()
+        await SpellingSelfTest.recordings()
         pages()
         return SelfTest.finish()
     }

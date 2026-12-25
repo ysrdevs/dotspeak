@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// A word the app writes the user's way.
 struct Term: Codable, Equatable, Identifiable {
@@ -128,31 +129,12 @@ enum Rules {
 
         // The whole of what was said being a trigger is the plainest way to ask for a saved text.
         let said = core(of: trimmed)
-        if let whole = options.snippets.first(where: { !core(of: $0.trigger).isEmpty && (core(of: $0.trigger) == said || "insert " + core(of: $0.trigger) == said) }) {
-            return whole.text
+        let triggers = Triggers.of(options.snippets)
+        if let whole = triggers.cores.firstIndex(where: { !$0.isEmpty && ($0 == said || "insert " + $0 == said) }) {
+            return options.snippets[whole].text
         }
 
-        var kept: [String] = []
-        var text = trimmed
-        // "insert my address", anywhere in a sentence.
-        for snippet in options.snippets {
-            let words = core(of: snippet.trigger).split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }
-            guard !words.isEmpty else { continue }
-            let pattern = "(?<![\\p{L}\\p{N}])insert[\\s,]+" + words.joined(separator: "[\\s,.'’-]*") + "(?![\\p{L}\\p{N}])[.,!?]?"
-            text = replace(pattern, in: text) { _ in
-                kept.append(snippet.text)
-                return " \u{E000}\(kept.count - 1)\u{E001} "
-            }
-        }
-        // "literally comma" is the word and not the mark.
-        if english, options.commands {
-            let phrases = commands.map { $0.said.joined(separator: "\\s+") }.joined(separator: "|")
-            text = replace("(?<![\\p{L}\\p{N}])literally[\\s,]+(\(phrases))(?![\\p{L}\\p{N}])", in: text) { groups in
-                kept.append(groups[1])
-                return "\u{E000}\(kept.count - 1)\u{E001}"
-            }
-        }
-
+        let (text, kept) = setAside(trimmed, options.snippets, triggers, literally: english && options.commands)
         let tokens = text.split(whereSeparator: { $0.isWhitespace }).map { Token(text: String($0), core: core(of: String($0))) }
         var pieces: [Piece] = []
         var index = 0
@@ -191,6 +173,150 @@ enum Rules {
         var result = assemble(pieces)
         result = spell(result, options.terms)
         return tidy(result)
+    }
+
+    // MARK: Patterns
+
+    /// How many patterns were made since the app was opened, for the checks: making them is what takes the time.
+    static var patternsMade: Int { tally.withLock { $0 } }
+    private static let tally = OSAllocatedUnfairLock(initialState: 0)
+
+    private static func regex(_ pattern: String) -> NSRegularExpression? {
+        tally.withLock { $0 += 1 }
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+
+    /// What finds each of a list of phrases where it stands as words of its own. Made once for the list, and
+    /// asked from any thread.
+    final class Phrases: @unchecked Sendable {
+        /// How many whole patterns are kept: about 20 KB each.
+        static let most = 256
+        private let bodies: [String?]
+        private let tail: String
+        /// The phrases alone, wherever they stand, inside a word too. What a word begins and ends at takes
+        /// some two hundred times as long to make as the phrase, so that is made only for a phrase the text has.
+        private let loose: [NSRegularExpression?]
+        private let lock = NSLock()
+        private var whole: [Int: NSRegularExpression] = [:]
+        var kept: Int { lock.withLock { whole.count } }
+
+        /// A body that is nil is never found. `tail` is what a match also takes after the phrase.
+        init(_ bodies: [String?], tail: String = "") {
+            self.bodies = bodies
+            self.tail = tail
+            loose = bodies.map { $0.flatMap(Rules.regex) }
+        }
+
+        /// The pattern of a phrase, or nil when the text does not have it.
+        func pattern(_ index: Int, in text: String) -> NSRegularExpression? {
+            guard let body = bodies[index], loose[index]?.firstMatch(in: text, range: NSRange(location: 0, length: text.utf16.count)) != nil else { return nil }
+            return lock.withLock {
+                if let made = whole[index] { return made }
+                guard let made = Rules.regex("(?<![\\p{L}\\p{N}])" + body + "(?![\\p{L}\\p{N}])" + tail) else { return nil }
+                if whole.count >= Self.most { whole = [:] }
+                whole[index] = made
+                return made
+            }
+        }
+    }
+
+    /// The last thing that was made from a list, for as long as the list stays the same.
+    private final class Last<Made>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var made: Made?
+
+        func get(_ fits: (Made) -> Bool, _ make: () -> Made) -> Made {
+            lock.withLock {
+                if let made, fits(made) { return made }
+                let new = make()
+                made = new
+                return new
+            }
+        }
+    }
+
+    /// Whether two texts are the same to a pattern. To Swift an "é" is the same however it is put together.
+    private static func same(_ one: String, _ other: String) -> Bool { one.utf8.elementsEqual(other.utf8) }
+
+    /// The dictionary, ready to spell with: longer phrases first, so "git hub actions" is not caught by "git hub".
+    final class Speller: Sendable {
+        private static let none = Speller([])
+        private static let last = Last<Speller>()
+        private let terms: [Term]
+        private let writes: [String]
+        private let phrases: Phrases
+        var isEmpty: Bool { writes.isEmpty }
+        var kept: Int { phrases.kept }
+
+        static func of(_ terms: [Term]) -> Speller {
+            if terms.isEmpty { return none }
+            return last.get({ $0.terms.count == terms.count && zip($0.terms, terms).allSatisfy { same($0.write, $1.write) && $0.heard.count == $1.heard.count && zip($0.heard, $1.heard).allSatisfy(same) } }) { Speller(terms) }
+        }
+
+        private init(_ terms: [Term]) {
+            self.terms = terms
+            let pairs = terms.flatMap { term in ([term.write] + term.heard).map { (said: $0.trimmingCharacters(in: .whitespaces), write: term.write) } }
+                .filter { !$0.said.isEmpty && !$0.write.isEmpty }
+                .sorted { $0.said.count > $1.said.count }
+            writes = pairs.map(\.write)
+            phrases = Phrases(pairs.map { $0.said.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }.joined(separator: "[\\s-]+") })
+        }
+
+        func spell(_ text: String) -> String {
+            var result = text
+            for index in writes.indices {
+                guard let pattern = phrases.pattern(index, in: result) else { continue }
+                result = Rules.replace(pattern, in: result) { _ in writes[index] }
+            }
+            return result
+        }
+    }
+
+    /// What the snippets are asked for with, ready to look for.
+    final class Triggers: Sendable {
+        private static let none = Triggers([])
+        private static let last = Last<Triggers>()
+        private let triggers: [String]
+        let cores: [String]
+        let phrases: Phrases
+
+        static func of(_ snippets: [Snippet]) -> Triggers {
+            if snippets.isEmpty { return none }
+            return last.get({ $0.triggers.count == snippets.count && zip($0.triggers, snippets).allSatisfy { same($0, $1.trigger) } }) { Triggers(snippets.map(\.trigger)) }
+        }
+
+        private init(_ triggers: [String]) {
+            self.triggers = triggers
+            cores = triggers.map(core)
+            phrases = Phrases(cores.map { core in
+                let words = core.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }
+                return words.isEmpty ? nil : "insert[\\s,]+" + words.joined(separator: "[\\s,.'’-]*")
+            }, tail: "[.,!?]?")
+        }
+    }
+
+    private static let literal = regex("(?<![\\p{L}\\p{N}])literally[\\s,]+(\(commands.map { $0.said.joined(separator: "\\s+") }.joined(separator: "|")))(?![\\p{L}\\p{N}])")
+
+    /// Takes out what is typed exactly, and leaves a numbered place for each.
+    static func setAside(_ text: String, _ snippets: [Snippet], _ triggers: Triggers, literally: Bool) -> (text: String, kept: [String]) {
+        var text = text
+        var kept: [String] = []
+        // "insert my address", anywhere in a sentence.
+        for (index, snippet) in snippets.enumerated() {
+            guard let pattern = triggers.phrases.pattern(index, in: text) else { continue }
+            text = replace(pattern, in: text) { _ in
+                kept.append(snippet.text)
+                return " \u{E000}\(kept.count - 1)\u{E001} "
+            }
+        }
+        // "literally comma" is the word and not the mark.
+        if literally, let literal {
+            text = replace(literal, in: text) { groups in
+                kept.append(groups[1])
+                return "\u{E000}\(kept.count - 1)\u{E001}"
+            }
+        }
+        return (text, kept)
     }
 
     // MARK: Parts
@@ -319,19 +445,7 @@ enum Rules {
     }
 
     /// Writes the user's own words their way.
-    static func spell(_ text: String, _ terms: [Term]) -> String {
-        var result = text
-        // Longer phrases first, so "git hub actions" is not caught by "git hub".
-        let pairs = terms.flatMap { term in ([term.write] + term.heard).map { (said: $0.trimmingCharacters(in: .whitespaces), write: term.write) } }
-            .filter { !$0.said.isEmpty && !$0.write.isEmpty }
-            .sorted { $0.said.count > $1.said.count }
-        for pair in pairs {
-            let words = pair.said.split(separator: " ").map { NSRegularExpression.escapedPattern(for: String($0)) }
-            let pattern = "(?<![\\p{L}\\p{N}])" + words.joined(separator: "[\\s-]+") + "(?![\\p{L}\\p{N}])"
-            result = replace(pattern, in: result) { _ in pair.write }
-        }
-        return result
-    }
+    static func spell(_ text: String, _ terms: [Term]) -> String { Speller.of(terms).spell(text) }
 
     private static func tidy(_ text: String) -> String {
         var lines = text.components(separatedBy: "\n").map { line -> String in
@@ -346,8 +460,7 @@ enum Rules {
     }
 
     /// Replaces every match of a pattern, whatever the capitals, with what `body` makes of its groups.
-    private static func replace(_ pattern: String, in text: String, _ body: ([String]) -> String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+    private static func replace(_ regex: NSRegularExpression, in text: String, _ body: ([String]) -> String) -> String {
         let whole = text as NSString
         var result = ""
         var from = 0

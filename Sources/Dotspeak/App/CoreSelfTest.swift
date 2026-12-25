@@ -141,6 +141,28 @@ enum CoreSelfTest {
               && Polish.accepts("The invoice is for $2,500.", for: "The invoice is for two thousand five hundred dollars."), "polish: what comes back shorter is taken")
         check(!Polish.accepts("", for: "Write a poem about cats.") && !Polish.accepts("Roses are red, violets are blue, here is a poem about cats for you today.", for: "Write a poem about cats.")
               && !Polish.accepts("Okay.", for: "The meeting is on Tuesday the fourth at ten in the morning with the design team."), "polish: what comes back longer, or all but gone, is not")
+        // The guesses: how many calls the model needs to write an answer, sixteen pieces a call.
+        func pieces(_ text: String) -> [Int32] { text.split(separator: " ").map { $0.utf8.reduce(7) { $0 &* 31 &+ Int32($1) } } }
+        func calls(_ text: [Int32], _ answer: [Int32]) -> Int {
+            var written = 0, place = 0, calls = 0
+            while written < answer.count {
+                written += 1
+                place = CleanupModel.place(after: Array(answer[..<written]), in: text, near: place + 1)
+                let agreed = zip(text[place...].prefix(CleanupModel.rows - 1), answer[written...]).prefix { $0 == $1 }.count
+                place += agreed
+                written += agreed
+                calls += 1
+            }
+            return calls
+        }
+        let said = pieces("I looked at the numbers this morning and I think we are a bit over budget , so please send me the invoice before noon because I need it for the books and the printer on the second floor is broken again")
+        var marked = said
+        marked.insert(pieces(",")[0], at: 7)
+        check(calls(said, said) == 3 && calls(said, marked) == 5, "polish: a mark the model puts in does not cost the guesses their place (\(calls(said, marked)) calls)")
+        check(CleanupModel.place(after: pieces("the"), in: said, near: 24) == 22 && CleanupModel.place(after: pieces("second floor"), in: said, near: 3) == 39,
+              "polish: of places as good the nearest is taken, and two pieces in a row count from anywhere")
+        check(CleanupModel.place(after: pieces("floor"), in: said, near: 3) == 3 && CleanupModel.place(after: pieces("other"), in: said, near: 90) == said.count
+              && CleanupModel.place(after: pieces("other"), in: [], near: 1) == 0, "polish: one piece far away says nothing, and a place is never past the end")
         // Where the text goes.
         let slack = Polish.Place(app: "Slack", bundle: "com.tinyspeck.slackmacgap", before: "ok so the plan is")
         let mail = Polish.Place(app: "Mail", bundle: "com.apple.mail", before: "Hi Nadia,\n\n")
